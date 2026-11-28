@@ -1,4 +1,4 @@
-// Token Radar's model, radar-6. The entry reads the contest's sealed DefiLlama snapshot
+// Token Radar's model, radar-7. The entry reads the contest's sealed DefiLlama snapshot
 // (758 protocols, as_of 2026-11-14) and scores every pre-token protocol with a fitted
 // two-factor model, then checks the fit three ways before it trusts a term.
 //
@@ -27,7 +27,7 @@
 // The model is fitted on the snapshot and the validation tables print what the held-out
 // tests actually returned, good or bad.
 
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 export type RawProtocol = {
   slug: string;
@@ -376,16 +376,31 @@ export type ValuePeer = {
   growthSqrt: number; // sign-preserving sqrt of the growth feature, the transform trial
   age: number; // ln(age_days + 1)
   chains: number; // ln(chain count)
+  carry: number; // market-relative 7-day growth, the v7 trial term
   dated: boolean;
   category: string; // the protocol's category: the validation must price a peer with its
   // own category effect, not the 'Other' fallback (a bare ValuePeer carries no .category
   // of its own, so predictLogMultiple would silently use the wrong effect).
 };
 
+// Market-relative 7-day growth ("carry", the v7 trial): a peer's change_7d minus the
+// median change_7d over the value peers, clamped to ±25 points and scaled to a fraction;
+// 0 when the peer's change_7d is null, and the market median is 0 when no peer reports one.
+export function carryMarketOf(peers: { change_7d: number | null }[]): number {
+  const changes = peers.map((p) => p.change_7d).filter((v): v is number => v !== null);
+  return changes.length ? median(changes) : 0;
+}
+export function carryFeature(change_7d: number | null, market: number): number {
+  if (change_7d === null || change_7d === undefined) return 0;
+  return Math.min(25, Math.max(-25, change_7d - market)) / 100;
+}
+
 function valuePeers(snap: Snapshot): ValuePeer[] {
   const asOf = snap.as_of;
-  return snap.protocols
-    .filter((p) => !isPreToken(p) && p.category !== 'CEX' && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !NOT_LAUNCH_CANDIDATE_CATEGORIES.has(p.category ?? ''))
+  const listed = snap.protocols
+    .filter((p) => !isPreToken(p) && p.category !== 'CEX' && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !NOT_LAUNCH_CANDIDATE_CATEGORIES.has(p.category ?? ''));
+  const market = carryMarketOf(listed);
+  return listed
     .map((p) => {
       const age = ageDays(asOf, p.listed_at);
       const size = sizeFeature(p.tvl_usd);
@@ -401,6 +416,7 @@ function valuePeers(snap: Snapshot): ValuePeer[] {
         growthSqrt: Math.sign(growth) * Math.sqrt(Math.abs(growth)),
         age: ageFeature(age),
         chains,
+        carry: carryFeature(p.change_7d, market),
         dated: age !== null,
         category: p.category ?? 'Other',
       };
@@ -437,16 +453,19 @@ function linearFeatures(peer: ValuePeer, terms: string[], growthSqrt = false): n
     else if (t === 'growth') out.push(growthSqrt ? peer.growthSqrt : peer.growth);
     else if (t === 'age') out.push(peer.age);
     else if (t === 'chains') out.push(peer.chains);
+    else if (t === 'carry') out.push(peer.carry);
   }
   return out;
 }
 
 // The feature row for any protocol (a peer or a board row): the same arithmetic in both.
-export function valueFeatureRow(p: { tvl_usd: number; change_7d: number | null; chains: string[]; category: string | null }, age: number | null): { size: number; size2: number; sizeChains: number; growth: number; growthSqrt: number; age: number; chains: number; category: string | null } {
+// `market` is the median change_7d over the value peers (see carryMarketOf); a board row
+// priced without it would carry 0, so buildRadar passes the fitted market in.
+export function valueFeatureRow(p: { tvl_usd: number; change_7d: number | null; chains: string[]; category: string | null }, age: number | null, market = 0): { size: number; size2: number; sizeChains: number; growth: number; growthSqrt: number; age: number; chains: number; carry: number; category: string | null } {
   const size = sizeFeature(p.tvl_usd);
   const chains = chainFeature(p.chains);
   const growth = growthFeature(p.change_7d);
-  return { size, size2: size * size, sizeChains: size * chains, growth, growthSqrt: Math.sign(growth) * Math.sqrt(Math.abs(growth)), age: ageFeature(age), chains, category: p.category };
+  return { size, size2: size * size, sizeChains: size * chains, growth, growthSqrt: Math.sign(growth) * Math.sqrt(Math.abs(growth)), age: ageFeature(age), chains, carry: carryFeature(p.change_7d, market), category: p.category };
 }
 
 function fitValueModel(peers: ValuePeer[], terms: string[], opts: ValueFitOpts = {}): ValueModel {
@@ -480,7 +499,7 @@ function fitValueModel(peers: ValuePeer[], terms: string[], opts: ValueFitOpts =
   return { beta, terms, catEffect, globalLogMultiple: Math.log(median(peers.map((peer) => Math.exp(peer.y)))), n: peers.length, growthSqrt, huberC, catK };
 }
 
-function predictLogMultiple(model: ValueModel, peer: { size: number; size2: number; sizeChains: number; growth: number; growthSqrt: number; age: number; chains: number; category: string | null }): number {
+function predictLogMultiple(model: ValueModel, peer: { size: number; size2: number; sizeChains: number; growth: number; growthSqrt: number; age: number; chains: number; carry: number; category: string | null }): number {
   let pred = 0;
   const row = linearFeatures(peer as ValuePeer, model.terms.filter((t) => t !== 'category'), model.growthSqrt);
   for (let j = 0; j < row.length; j++) pred += row[j] * model.beta[j];
@@ -511,7 +530,7 @@ export type ValueValidation = {
   // The linear coefficients in ladder order (intercept first), so the dashboard recomputes
   // a row with the identical arithmetic the program used for board.json.
   beta: number[];
-  fit: { intercept: number; sizeSlope: number; size2Coef: number; sizeChainsCoef: number; growthCoef: number; ageCoef: number; chainCoef: number; globalMultiple: number };
+  fit: { intercept: number; sizeSlope: number; size2Coef: number; sizeChainsCoef: number; growthCoef: number; ageCoef: number; chainCoef: number; carryCoef: number; globalMultiple: number };
   catEffects: { category: string; effect: number; live: number }[];
   residualQuantiles: { p10: number; p25: number; p75: number; p90: number };
   coverage: { looP25P75: number; looP10P90: number; wfP25P75: number; wfP10P90: number };
@@ -538,6 +557,9 @@ export type ValueValidation = {
   huberC: number;
   catK: number;
   tvlFloor: number | null;
+  // The median change_7d over the value peers the carry term is measured against, so a
+  // board row's carry is the same arithmetic as a peer's.
+  carryMarket: number;
 };
 
 function fitValueValidation(snap: Snapshot): { validation: ValueValidation; model: ValueModel } {
@@ -653,6 +675,9 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
       if (kept) {
         tvlFloor = 1e6;
         peers = filtered;
+        // The carry term is measured against the floored peers' market, not the full set's.
+        const m = carryMarketOf(peers.map((peer) => peer.p));
+        peers.forEach((peer) => { peer.carry = carryFeature(peer.p.change_7d, m); });
         run = runLadder(peers);
         keptTerms = run.keptTerms;
         const last = run.ladder.filter((r) => r.kept).pop()!;
@@ -745,6 +770,16 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
       const best = catKSweep.slice().sort((a, b) => (a.loo + a.walkForward) - (b.loo + b.walkForward))[0]!;
       trials.push({ term: `+ category effect, k=${best.k} (best of sweep)`, loo: best.loo, walkForward: best.walkForward, kept: false });
     }
+  }
+  // (v7) carry — market-relative 7-day growth, on top of the kept terms, judged on the
+  // adopted estimator against the ladder's final numbers, like every trial before it.
+  {
+    const trial = keptTerms.concat(['carry']);
+    const loo = looMiss(trial);
+    const wf = wfMiss(trial);
+    const kept = loo < prevLoo && wf < prevWf;
+    trials.push({ term: '+ carry, market-relative 7-day growth', loo, walkForward: wf, kept });
+    if (kept) { keptTerms.push('carry'); prevLoo = loo; prevWf = wf; }
   }
   const model = fitValueModel(peers, keptTerms, opts);
   // Third held-out test: leave-one-category-out — refit without each category's peers and
@@ -851,6 +886,7 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
       growthCoef: betaByTerm('growth'),
       ageCoef: betaByTerm('age'),
       chainCoef: betaByTerm('chains'),
+      carryCoef: betaByTerm('carry'),
       globalMultiple: Math.exp(model.globalLogMultiple),
     },
     catEffects,
@@ -870,6 +906,7 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     huberC: opts.huberC ?? 1.345,
     catK: opts.catK ?? 3,
     tvlFloor,
+    carryMarket: carryMarketOf(peers.map((peer) => peer.p)),
   };
   return { validation, model };
 }
@@ -886,6 +923,11 @@ export type OddsPeer = {
   years: number;
   yearsLog: number; // ln(years + 1), the transform trial
   yearsSqrt: number; // sqrt(years), the transform trial
+  years2: number; // years^2, the v7 quadratic trial term
+  yb1: number; // 1 in [1,2) years, the v7 bucketed-years trial dummies
+  yb2: number; // 1 in [2,3) years
+  yb3: number; // 1 in [3,5) years
+  yb4: number; // 1 at 5+ years (the [0,1) band is the omitted baseline)
   size: number;
   relSize: number; // ln TVL minus the category's median ln TVL among TRAINING peers; set by
   // setRelSize before each held-out scoring, so no test peer leaks into its own feature
@@ -921,7 +963,7 @@ export type OddsValidation = {
   // v6: every further trial with both held-out numbers; the years transform the tests pick;
   // Platt recalibration (null when the trials reject it); convergence settings tried.
   trials: OddsTrialRow[];
-  yearsTransform: 'linear' | 'log' | 'sqrt';
+  yearsTransform: 'linear' | 'log' | 'sqrt' | 'bucketed';
   platt: { a: number; b: number } | null;
   convergence: { label: string; tenFold: number; walkForward: number; adopted: boolean }[];
   // Third and fourth held-out tests: a 3-fold time split (earliest third prices the middle,
@@ -942,6 +984,8 @@ function oddsFeatures(peer: OddsPeer, terms: string[]): number[] {
     if (t === 'years') out.push(peer.years);
     else if (t === 'yearsLog') out.push(peer.yearsLog);
     else if (t === 'yearsSqrt') out.push(peer.yearsSqrt);
+    else if (t === 'years2') out.push(peer.years2);
+    else if (t === 'yearsBucket') out.push(peer.yb1, peer.yb2, peer.yb3, peer.yb4);
     else if (t === 'size') out.push(peer.size);
     else if (t === 'relSize') out.push(peer.relSize);
     else if (t === 'growth') out.push(peer.growth);
@@ -979,6 +1023,11 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
         years,
         yearsLog: Math.log(years + 1),
         yearsSqrt: Math.sqrt(years),
+        years2: years * years,
+        yb1: years >= 1 && years < 2 ? 1 : 0,
+        yb2: years >= 2 && years < 3 ? 1 : 0,
+        yb3: years >= 3 && years < 5 ? 1 : 0,
+        yb4: years >= 5 ? 1 : 0,
         size: sizeFeature(p.tvl_usd),
         relSize: 0,
         growth: growthFeature(p.change_7d),
@@ -1137,7 +1186,7 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
 
   // ---- v6 trials, each against the ladder's final numbers ----
   const trials: OddsTrialRow[] = [];
-  let yearsTransform: 'linear' | 'log' | 'sqrt' = 'linear';
+  let yearsTransform: 'linear' | 'log' | 'sqrt' | 'bucketed' = 'linear';
   let logOpts: LogisticOpts = {};
   let plattParams: { a: number; b: number } | null = null;
   // (b) years transforms: log(years+1) and sqrt(years) in place of linear years.
@@ -1206,6 +1255,45 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
   }
   const finalOpts: ScoreOpts = { logOpts, platt: plattParams !== null };
 
+  // ---- v7 trials: three logistic variants on the adopted fit (L2 0.01 + Platt),
+  // judged against the final numbers above, same both-tests rule. The v6 log-years
+  // trial tested the transform mid-ladder, before relative size and Platt; the v7
+  // log-years row re-tests it on the adopted fit, so the three rows share one baseline.
+  {
+    const trial = keptTerms.map((term) => (term === 'years' ? 'yearsBucket' : term));
+    const ten = tenFoldBrier(trial, finalOpts);
+    const wf = wfBrier(trial, finalOpts);
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: 'v7: years as buckets [1,2),[2,3),[3,5),[5y+) (replaces linear years)', tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) {
+      for (let i = 0; i < keptTerms.length; i++) if (keptTerms[i] === 'years') keptTerms[i] = 'yearsBucket';
+      yearsTransform = 'bucketed';
+      prevTen = ten.brier;
+      prevWf = wf.brier;
+    }
+  }
+  {
+    const trial = keptTerms.map((term) => (term === 'years' ? 'yearsLog' : term));
+    const ten = tenFoldBrier(trial, finalOpts);
+    const wf = wfBrier(trial, finalOpts);
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: 'v7: years as log(years+1) (replaces linear years)', tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) {
+      for (let i = 0; i < keptTerms.length; i++) if (keptTerms[i] === 'years') keptTerms[i] = 'yearsLog';
+      yearsTransform = 'log';
+      prevTen = ten.brier;
+      prevWf = wf.brier;
+    }
+  }
+  {
+    const trial = keptTerms.concat(['years2']);
+    const ten = tenFoldBrier(trial, finalOpts);
+    const wf = wfBrier(trial, finalOpts);
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: 'v7: years + years²', tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) { keptTerms.push('years2'); prevTen = ten.brier; prevWf = wf.brier; }
+  }
+
   if (keptTerms.includes('relSize')) setRelSize(peers, []);
   const finalFit = logisticFit(peers.map((peer) => oddsFeatures(peer, keptTerms)), peers.map((peer) => peer.y), logOpts);
   const finalOffsets = keptTerms.includes('category') ? catOffsets(peers, CATEGORY_SHRINK_K) : new Map<string, number>();
@@ -1223,7 +1311,7 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
     return idx >= 0 ? raw[idx + 1] : 0;
   };
   const buckets: { bucket: string; peers: number; withToken: number; rate: number }[] = [];
-  for (const [label, lo, hi] of [['0 to 1', 0, 1], ['1 to 2', 1, 2], ['2 to 3', 2, 3], ['3 or more', 3, Infinity]] as [string, number, number][]) {
+  for (const [label, lo, hi] of [['0 to 1', 0, 1], ['1 to 2', 1, 2], ['2 to 3', 2, 3], ['3 to 5', 3, 5], ['5 or more', 5, Infinity]] as [string, number, number][]) {
     const inBucket = peers.filter((peer) => peer.years >= lo && peer.years < hi);
     const t = inBucket.reduce((a, peer) => a + peer.y, 0);
     buckets.push({ bucket: label, peers: inBucket.length, withToken: t, rate: inBucket.length ? t / inBucket.length : 0 });
@@ -1324,6 +1412,8 @@ export function oddsOf(fit: { w: number[]; mean: number[]; sd: number[] }, terms
     if (t === 'years') x.push(years);
     else if (t === 'yearsLog') x.push(Math.log(years + 1));
     else if (t === 'yearsSqrt') x.push(Math.sqrt(years));
+    else if (t === 'years2') x.push(years * years);
+    else if (t === 'yearsBucket') x.push(years >= 1 && years < 2 ? 1 : 0, years >= 2 && years < 3 ? 1 : 0, years >= 3 && years < 5 ? 1 : 0, years >= 5 ? 1 : 0);
     else if (t === 'size') x.push(sizeFeature(row.tvl_usd));
     else if (t === 'relSize') x.push(row.rel_size ?? 0);
     else if (t === 'growth') x.push(growthFeature(row.change_7d));
@@ -1598,7 +1688,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
       const m = fitValueModel(sample, valueValidation.keptTerms, valueOpts);
       const scored = ranked.map((p) => {
         const age = ageDays(snap.as_of, p.listed_at);
-        const logMult = predictLogMultiple(m, valueFeatureRow(p, age));
+        const logMult = predictLogMultiple(m, valueFeatureRow(p, age, valueValidation.carryMarket));
         const launch = p.tvl_usd * Math.exp(logMult);
         const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category, rel_size: relSizeOf(p) }, oddsOffsets, oddsPlatt);
         return { slug: p.slug, implied: Math.max(1, Math.round(launch * odds)) };
@@ -1613,7 +1703,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
 
   const rows: BoardRow[] = ranked.map((p) => {
     const age = ageDays(snap.as_of, p.listed_at);
-    const logMult = predictLogMultiple(valueModel, valueFeatureRow(p, age));
+    const logMult = predictLogMultiple(valueModel, valueFeatureRow(p, age, valueValidation.carryMarket));
     const launch = p.tvl_usd * Math.exp(logMult);
     const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category, rel_size: relSizeOf(p) }, oddsOffsets, oddsPlatt);
     const implied = Math.max(1, Math.round(launch * odds));
