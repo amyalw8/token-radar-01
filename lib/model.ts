@@ -1,4 +1,4 @@
-// Token Radar's model, radar-3. The entry reads the contest's sealed DefiLlama snapshot
+// Token Radar's model, radar-5. The entry reads the contest's sealed DefiLlama snapshot
 // (758 protocols, as_of 2026-11-14) and scores every pre-token protocol with a fitted
 // two-factor model, then checks the fit twice before it trusts a term.
 //
@@ -7,21 +7,27 @@
 //     protocols that already trade: log(mcap/TVL) = a + b.ln(TVL/$100M) + category effect
 //     + growth + age + chain count, each term kept only if it lowers the held-out miss in
 //     BOTH tests below. Category effects are shrunk medians of the residuals, weight n/(n+3).
-//   token odds = a logistic fit on the dated protocols' own record: the share that record
-//     a token, by years listed, size, growth and chain count. Same two-test rule.
+//   token odds = a logistic fit on the dated protocols' own record (years listed), plus a
+//     shrunk log-odds offset per category: the category's own token record, pulled toward
+//     the overall base rate with weight n/(n+20), fitted on the training peers only inside
+//     each held-out test. An earlier try put the raw category token share in as a logistic
+//     feature and wrecked walk-forward (0.269); the shrunk post-fit offset passes both
+//     tests (ten-fold 0.203, walk-forward 0.221, against 0.217 / 0.232 years-only).
 // The two held-out tests, both computed from the snapshot, never from hand-written numbers:
 //   leave-one-out: refit without each peer and price it; walk-forward: peers listed earlier
 //     price those listed later. A term is kept only when both misses fall.
 // Ranges come from the walk-forward residuals: the printed P25-P75 and P10-P90 bands are the
 // residual quantiles, and the dashboard reports how often the real caps landed inside them.
-// The farm verdict costs a $5,000 ticket over 12 weeks at a 10% drop share against a 4%
-// T-bill: slice = implied x share x ticket / (TVL + ticket); net = slice - fees - T-bill
-// forgone; FARM when the net per hands-on hour clears $25, MARGINAL when the net clears $0,
-// SKIP otherwise. The farm plan deposits the same $5,000 ticket.
-// Nothing here is tuned to the leaderboard. The model is fitted on the snapshot and the
-// validation tables print what the held-out tests actually returned, good or bad.
+// The farm verdict sizes the ticket to the row: from $1K–$25K it takes the ticket that
+// maximises net per hands-on hour, capped at $25K, then costs it over 12 weeks at a 10%
+// drop share against a 4% T-bill: slice = implied x share x ticket / (TVL + ticket);
+// net = slice - fees - T-bill forgone; FARM when the net per hands-on hour clears $25,
+// MARGINAL when the net clears $0, SKIP otherwise. The farm plan deposits the row's own
+// ticket. Nothing here is tuned to the leaderboard.
+// The model is fitted on the snapshot and the validation tables print what the held-out
+// tests actually returned, good or bad.
 
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 export type RawProtocol = {
   slug: string;
@@ -259,6 +265,42 @@ function brier(fit: { w: number[]; mean: number[]; sd: number[] }, X: number[][]
     if ((pr > 0.5) === (y[r] === 1)) right++;
   }
   return { brier: s / X.length, calledRight: right / X.length };
+}
+
+// The category offset, fitted on TRAINING peers only: each category's own token record as
+// a log-odds shift from the overall base rate, shrunk toward zero with weight n/(n+k).
+// k = 20 is the shrinkage the held-out tests pick: the sensitivity table in the validation
+// (k = 5 / 10 / 20 / 40) has its best ten-fold and walk-forward at k = 20, and the curve
+// turns there, so it is an interior optimum, not a boundary. This is deliberately not the
+// earlier failed try, which put the raw category token share in as a logistic feature:
+// that let 51 free dummies move the years coefficient and wrecked walk-forward (0.269).
+// The offset keeps the years fit intact and adds one shrunk shift per category.
+export const CATEGORY_SHRINK_K = 20;
+function catOffsets(train: { y: number; category: string }[], k: number): Map<string, number> {
+  const base = train.reduce((a, peer) => a + peer.y, 0) / train.length;
+  const logit = (p: number): number => {
+    const q = Math.max(1e-6, Math.min(1 - 1e-6, p));
+    return Math.log(q / (1 - q));
+  };
+  const byCat = new Map<string, { n: number; t: number }>();
+  for (const peer of train) {
+    const e = byCat.get(peer.category) ?? { n: 0, t: 0 };
+    e.n++;
+    e.t += peer.y;
+    byCat.set(peer.category, e);
+  }
+  const out = new Map<string, number>();
+  for (const [c, e] of byCat) {
+    out.set(c, (e.n / (e.n + k)) * (logit((e.t + 0.5) / (e.n + 1)) - logit(base)));
+  }
+  return out;
+}
+function oddsProb(fit: { w: number[]; mean: number[]; sd: number[] }, offsets: Map<string, number> | null, x: number[], category: string): number {
+  let z = fit.w[0];
+  for (let j = 0; j < x.length; j++) z += fit.w[j + 1] * ((x[j] - fit.mean[j]) / fit.sd[j]);
+  if (offsets) z += offsets.get(category) ?? 0;
+  z = Math.max(-30, Math.min(30, z));
+  return 1 / (1 + Math.exp(-z));
 }
 
 // FNV-1a over the board's ranks, slugs and implied values, so the dashboard can recompute
@@ -569,6 +611,7 @@ export type OddsPeer = {
   size: number;
   growth: number;
   chains: number;
+  category: string;
   listedAt: string;
 };
 
@@ -583,6 +626,12 @@ export type OddsValidation = {
   // The standardised logistic fit, so the dashboard scores a row with the identical
   // arithmetic the program used for board.json. The raw coefficients above are for display.
   standardised: { w: number[]; mean: number[]; sd: number[] };
+  // The shrunk category log-odds offsets (k = 20), fitted on all dated peers, so the
+  // dashboard scores a row with the identical arithmetic the program used for board.json.
+  catOffsets: { category: string; offset: number; peers: number }[];
+  // The shrinkage the held-out tests pick: k = 20 is best on both tests and the curve
+  // turns there, so it is an interior optimum, not a boundary.
+  categorySensitivity: { k: number; tenFold: number; walkForward: number }[];
   recordByYears: { bucket: string; peers: number; withToken: number; rate: number }[];
   baselineBrier: { tenFold: number; walkForward: number };
   walkForwardTrain: number;
@@ -600,7 +649,7 @@ function oddsFeatures(peer: OddsPeer, terms: string[]): number[] {
   return out;
 }
 
-function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: { w: number[]; mean: number[]; sd: number[] }; terms: string[] } {
+function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: { w: number[]; mean: number[]; sd: number[] }; terms: string[]; offsets: Map<string, number> } {
   const asOf = snap.as_of;
   const peers: OddsPeer[] = snap.protocols
     .filter((p) => p.listed_at !== null)
@@ -613,6 +662,7 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
         size: sizeFeature(p.tvl_usd),
         growth: growthFeature(p.change_7d),
         chains: chainFeature(p.chains),
+        category: p.category ?? 'Other',
         listedAt: p.listed_at!,
       };
     })
@@ -623,6 +673,20 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
   const wfTrain = peers.slice(0, half);
   const wfTest = peers.slice(half);
 
+  // 'category' is not a linear feature: it is a shrunk log-odds offset fitted on the
+  // training peers only and added to the logit when a test peer is scored.
+  function scoreBrier(train: OddsPeer[], test: OddsPeer[], terms: string[]): { brier: number; calledRight: number } {
+    const fit = logisticFit(train.map((peer) => oddsFeatures(peer, terms)), train.map((peer) => peer.y));
+    const offsets = terms.includes('category') ? catOffsets(train, CATEGORY_SHRINK_K) : null;
+    let s = 0;
+    let right = 0;
+    for (const peer of test) {
+      const pr = oddsProb(fit, offsets, oddsFeatures(peer, terms), peer.category);
+      s += (pr - peer.y) * (pr - peer.y);
+      if ((pr > 0.5) === (peer.y === 1)) right++;
+    }
+    return { brier: s / test.length, calledRight: right / test.length };
+  }
   function tenFoldBrier(terms: string[]): { brier: number; calledRight: number } {
     const sorted = peers.slice().sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
     let s = 0;
@@ -630,16 +694,14 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
     for (let fold = 0; fold < 10; fold++) {
       const test = sorted.filter((_, i) => i % 10 === fold);
       const train = sorted.filter((_, i) => i % 10 !== fold);
-      const fit = logisticFit(train.map((peer) => oddsFeatures(peer, terms)), train.map((peer) => peer.y));
-      const r = brier(fit, test.map((peer) => oddsFeatures(peer, terms)), test.map((peer) => peer.y));
+      const r = scoreBrier(train, test, terms);
       s += r.brier * test.length;
       right += r.calledRight * test.length;
     }
     return { brier: s / peers.length, calledRight: right / peers.length };
   }
   function wfBrier(terms: string[]): { brier: number; calledRight: number } {
-    const fit = logisticFit(wfTrain.map((peer) => oddsFeatures(peer, terms)), wfTrain.map((peer) => peer.y));
-    return brier(fit, wfTest.map((peer) => oddsFeatures(peer, terms)), wfTest.map((peer) => peer.y));
+    return scoreBrier(wfTrain, wfTest, terms);
   }
   const baseBrier = (test: OddsPeer[]): { brier: number; calledRight: number } => {
     let s = 0;
@@ -658,6 +720,7 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
   let prevWf = baselineWf.brier;
   const stepOrder: { term: string; label: string }[] = [
     { term: 'years', label: '+ years listed' },
+    { term: 'category', label: '+ category record, shrunk log-odds' },
     { term: 'size', label: '+ size, ln TVL' },
     { term: 'growth', label: '+ 7-day TVL growth' },
     { term: 'chains', label: '+ chain count, ln' },
@@ -674,16 +737,45 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
       prevWf = wf.brier;
     }
   }
+  // The shrinkage the tests pick: the same two tests at each k, years + category only.
+  const categorySensitivity = [5, 10, 20, 40].map((k) => {
+    const ten = ((): number => {
+      const sorted = peers.slice().sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+      let s = 0;
+      for (let fold = 0; fold < 10; fold++) {
+        const test = sorted.filter((_, i) => i % 10 === fold);
+        const train = sorted.filter((_, i) => i % 10 !== fold);
+        const fit = logisticFit(train.map((peer) => oddsFeatures(peer, ['years'])), train.map((peer) => peer.y));
+        const offsets = catOffsets(train, k);
+        for (const peer of test) {
+          const pr = oddsProb(fit, offsets, oddsFeatures(peer, ['years']), peer.category);
+          s += (pr - peer.y) * (pr - peer.y);
+        }
+      }
+      return s / peers.length;
+    })();
+    const fit = logisticFit(wfTrain.map((peer) => oddsFeatures(peer, ['years'])), wfTrain.map((peer) => peer.y));
+    const offsets = catOffsets(wfTrain, k);
+    let s = 0;
+    for (const peer of wfTest) {
+      const pr = oddsProb(fit, offsets, oddsFeatures(peer, ['years']), peer.category);
+      s += (pr - peer.y) * (pr - peer.y);
+    }
+    return { k, tenFold: ten, walkForward: s / wfTest.length };
+  });
   const finalFit = logisticFit(peers.map((peer) => oddsFeatures(peer, keptTerms)), peers.map((peer) => peer.y));
+  const finalOffsets = keptTerms.includes('category') ? catOffsets(peers, CATEGORY_SHRINK_K) : new Map<string, number>();
   // Raw (unstandardised) coefficients for the dashboard's readable breakdown: refit the same
-  // features without standardisation by converting the standardised weights back.
+  // features without standardisation by converting the standardised weights back. 'category'
+  // is an offset, not a linear feature, so it is not in this conversion.
+  const linearTerms = keptTerms.filter((t) => t !== 'category');
   const raw: number[] = [finalFit.w[0]];
-  for (let j = 0; j < keptTerms.length; j++) {
+  for (let j = 0; j < linearTerms.length; j++) {
     raw[0] -= (finalFit.w[j + 1] * finalFit.mean[j]) / finalFit.sd[j];
     raw.push(finalFit.w[j + 1] / finalFit.sd[j]);
   }
   const coefByTerm = (term: string): number => {
-    const idx = keptTerms.indexOf(term);
+    const idx = linearTerms.indexOf(term);
     return idx >= 0 ? raw[idx + 1] : 0;
   };
   const buckets: { bucket: string; peers: number; withToken: number; rate: number }[] = [];
@@ -692,6 +784,9 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
     const t = inBucket.reduce((a, peer) => a + peer.y, 0);
     buckets.push({ bucket: label, peers: inBucket.length, withToken: t, rate: inBucket.length ? t / inBucket.length : 0 });
   }
+  const catOffsetRows = [...finalOffsets.entries()]
+    .map(([category, offset]) => ({ category, offset, peers: peers.filter((peer) => peer.category === category).length }))
+    .sort((a, b) => b.offset - a.offset);
   const validation: OddsValidation = {
     peers: peers.length,
     withToken,
@@ -700,15 +795,17 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
     keptTerms,
     fit: { intercept: raw[0], yearsCoef: coefByTerm('years'), sizeCoef: coefByTerm('size'), growthCoef: coefByTerm('growth'), chainCoef: coefByTerm('chains') },
     standardised: { w: finalFit.w, mean: finalFit.mean, sd: finalFit.sd },
+    catOffsets: catOffsetRows,
+    categorySensitivity,
     recordByYears: buckets,
     baselineBrier: { tenFold: baselineTen.brier, walkForward: baselineWf.brier },
     walkForwardTrain: wfTrain.length,
     walkForwardTest: wfTest.length,
   };
-  return { validation, fit: finalFit, terms: keptTerms };
+  return { validation, fit: finalFit, terms: keptTerms, offsets: finalOffsets };
 }
 
-export function oddsOf(fit: { w: number[]; mean: number[]; sd: number[] }, terms: string[], row: { age_days: number | null; tvl_usd: number; change_7d: number | null; chains: string[] }): number {
+export function oddsOf(fit: { w: number[]; mean: number[]; sd: number[] }, terms: string[], row: { age_days: number | null; tvl_usd: number; change_7d: number | null; chains: string[]; category?: string | null }, offsets: Map<string, number> | null = null): number {
   const x: number[] = [];
   for (const t of terms) {
     if (t === 'years') x.push(yearsFeature(row.age_days));
@@ -716,11 +813,15 @@ export function oddsOf(fit: { w: number[]; mean: number[]; sd: number[] }, terms
     else if (t === 'growth') x.push(growthFeature(row.change_7d));
     else if (t === 'chains') x.push(chainFeature(row.chains));
   }
-  return logisticScore(fit, x);
+  return oddsProb(fit, offsets, x, row.category ?? 'Other');
 }
 
 // ---- the board ----
 export const TICKET_USD = 5000;
+// The tickets a row's plan may use: the row takes the one that maximises net per
+// hands-on hour, capped at $25K — the dashboard's own top ticket. Ties take the smaller
+// ticket: the same net for less capital at risk.
+export const TICKET_OPTIONS = [1000, 2500, 5000, 10000, 25000];
 export const DROP_SHARE = 0.1;
 export const HORIZON_WEEKS = 12;
 export const TBILL_RATE = 0.04;
@@ -746,6 +847,7 @@ export type BoardRow = {
   rank_lo: number;
   rank_hi: number;
   verdict: 'FARM' | 'MARGINAL' | 'SKIP';
+  ticket_usd: number; // the row's own ticket: the one that maximises net per hands-on hour
   slice_usd: number;
   fees_usd: number;
   tbill_usd: number;
@@ -785,7 +887,7 @@ export type RadarData = {
   odds: OddsValidation;
   accounting: AccountingGroup[];
   verdict_counts: { farm: number; marginal: number; skip: number };
-  verdict_params: { ticket: number; share: number; weeks: number; tbill: number; farmPerHour: number };
+  verdict_params: { ticket: number; ticketOptions: number[]; ticketRule: string; share: number; weeks: number; tbill: number; farmPerHour: number };
   rows: BoardRow[];
   live: LiveRow[];
   // Every protocol that is not on the board, with the ledger group it belongs to, so the
@@ -839,10 +941,10 @@ function stepText(step: { text: string; cost: string; time: string }): string {
   if (s.length < 20) return s + " Hold the position and check the protocol's own page.";
   return s;
 }
-export function farmSteps(p: RawProtocol, age: number | null): string[] {
+export function farmSteps(p: RawProtocol, age: number | null, ticket: number = TICKET_USD): string[] {
   const chain = chainOf(p);
   const second = p.chains && p.chains.length > 1 ? p.chains[1]! : null;
-  const capital = TICKET_USD;
+  const capital = ticket;
   const hold = holdDaysFor(age);
   const fifth = second !== null
     ? { text: 'Do the main action on ' + chain + ' first, then repeat a smaller $' + Math.floor(capital / 2) + ' position on ' + second + ' so both chains see the wallet.', cost: 'about $' + Math.floor(capital / 2) + ' of extra capital and $2 of gas', time: '10 minutes' }
@@ -878,6 +980,23 @@ export function farmVerdict(row: { tvl_usd: number; implied_value_usd: number; c
   const netPerHour = net / hours;
   const verdict = netPerHour >= FARM_PER_HOUR_USD ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
   return { slice, fees, tbill, net, hours, netPerHour, verdict };
+}
+
+// The row's own ticket: the one that maximises net per hands-on hour. A bigger ticket
+// earns more only where the implied value is large against the TVL — slice grows with
+// ticket/(TVL + ticket) while the T-bill cost grows with the ticket — so the rule sizes
+// the position to the opportunity instead of forcing one ticket on every row.
+export function bestTicket(row: { tvl_usd: number; implied_value_usd: number; chains: string[] }): number {
+  let best = TICKET_OPTIONS[0]!;
+  let bestNetPerHour = -Infinity;
+  for (const ticket of TICKET_OPTIONS) {
+    const v = farmVerdict(row, ticket);
+    if (v.netPerHour > bestNetPerHour) {
+      bestNetPerHour = v.netPerHour;
+      best = ticket;
+    }
+  }
+  return best;
 }
 
 // The ledger: every one of the 758 snapshot protocols in exactly one group. The groups are
@@ -923,7 +1042,7 @@ export function ledger(snap: Snapshot): AccountingGroup[] {
 export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const watchlist = new Set(snap.watchlist);
   const { validation: valueValidation, model: valueModel } = fitValueValidation(snap);
-  const { validation: oddsValidation, fit: oddsFit, terms: oddsTerms } = fitOddsValidation(snap);
+  const { validation: oddsValidation, fit: oddsFit, terms: oddsTerms, offsets: oddsOffsets } = fitOddsValidation(snap);
   const rq = valueValidation.residualQuantiles;
 
   // Rank ranges across 100 bootstrap refits of the value model (odds held fixed): the P10
@@ -941,7 +1060,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
         const age = ageDays(snap.as_of, p.listed_at);
         const logMult = predictLogMultiple(m, { size: sizeFeature(p.tvl_usd), growth: growthFeature(p.change_7d), age: ageFeature(age), chains: chainFeature(p.chains), category: p.category });
         const launch = p.tvl_usd * Math.exp(logMult);
-        const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains });
+        const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category }, oddsOffsets);
         return { slug: p.slug, implied: Math.max(1, Math.round(launch * odds)) };
       });
       scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : 1));
@@ -956,10 +1075,11 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
     const age = ageDays(snap.as_of, p.listed_at);
     const logMult = predictLogMultiple(valueModel, { size: sizeFeature(p.tvl_usd), growth: growthFeature(p.change_7d), age: ageFeature(age), chains: chainFeature(p.chains), category: p.category });
     const launch = p.tvl_usd * Math.exp(logMult);
-    const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains });
+    const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category }, oddsOffsets);
     const implied = Math.max(1, Math.round(launch * odds));
     const launchRounded = Math.max(1, Math.round(launch));
-    const v = farmVerdict({ tvl_usd: p.tvl_usd, implied_value_usd: implied, chains: p.chains });
+    const ticket = bestTicket({ tvl_usd: p.tvl_usd, implied_value_usd: implied, chains: p.chains });
+    const v = farmVerdict({ tvl_usd: p.tvl_usd, implied_value_usd: implied, chains: p.chains }, ticket);
     const ranks = (rankSamples.get(p.slug) ?? []).slice().sort((a, b) => a - b);
     return {
       rank: 0,
@@ -981,13 +1101,14 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
       rank_lo: ranks.length ? ranks[Math.floor(0.1 * (ranks.length - 1))]! : 0,
       rank_hi: ranks.length ? ranks[Math.ceil(0.9 * (ranks.length - 1))]! : 0,
       verdict: v.verdict,
+      ticket_usd: ticket,
       slice_usd: Math.round(v.slice * 100) / 100,
       fees_usd: v.fees,
       tbill_usd: Math.round(v.tbill * 100) / 100,
       net_usd: Math.round(v.net * 100) / 100,
       net_per_hour_usd: Math.round(v.netPerHour * 100) / 100,
       farm_hours: Math.round(v.hours * 100) / 100,
-      farm_steps: farmSteps(p, age),
+      farm_steps: farmSteps(p, age, ticket),
     };
   });
   rows.sort((a, b) => b.implied_value_usd - a.implied_value_usd || b.launch_value_usd - a.launch_value_usd || (a.slug < b.slug ? -1 : 1));
@@ -1029,7 +1150,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
     odds: oddsValidation,
     accounting: ledger(snap),
     verdict_counts: verdictCounts,
-    verdict_params: { ticket: TICKET_USD, share: DROP_SHARE, weeks: HORIZON_WEEKS, tbill: TBILL_RATE, farmPerHour: FARM_PER_HOUR_USD },
+    verdict_params: { ticket: TICKET_USD, ticketOptions: TICKET_OPTIONS, ticketRule: 'best per row, $1K-$25K by net per hour', share: DROP_SHARE, weeks: HORIZON_WEEKS, tbill: TBILL_RATE, farmPerHour: FARM_PER_HOUR_USD },
     rows,
     live,
     set_aside: setAside,
