@@ -1,9 +1,7 @@
-// Token Radar's plain dashboard, radar-3. It reads window.RADAR (written beside dashboard/ by
-// main.ts) and renders the ranked board, the full 758-protocol ledger, the held-out validation
-// tables, and a per-protocol detail drawer with the model's own inputs and a costed farm
-// verdict. No network: every byte it shows is in data.js. The page recomputes each row from
-// the snapshot figures and the fitted coefficients, so the code and board.json are visibly the
-// same arithmetic — the accounting strip says how many rows recomputed exactly.
+// Token Radar's plain dashboard, radar-4. Reads window.RADAR (written beside dashboard/
+// by main.ts) and renders the board, the 758-protocol ledger, the held-out validation
+// tables, and a per-protocol detail drawer. No network. The page recomputes each row, so
+// the code and board.json are visibly the same arithmetic.
 (function () {
   'use strict';
 
@@ -37,8 +35,6 @@
   function fmtMult(n) { return 'x' + n.toFixed(3); }
   function fmtOdds(o) { return Math.round(o * 100) + '%'; }
 
-  // The model in the browser, ported from lib/model.ts with the identical arithmetic, so the
-  // page recomputes a row from the snapshot figures and checks the number board.json carries.
   // Linear features, in ladder order: size, growth, age, chain count. Only the kept terms
   // enter; the coefficients ride in DATA.value.beta, intercept first.
   function featuresOf(row) {
@@ -99,9 +95,6 @@
     return ('0000000' + h.toString(16)).slice(-8);
   }
 
-  // The farm verdict, ported from lib/model.ts: slice = implied x share x ticket / (TVL +
-  // ticket); fees $3 setup + $8 deposit + $2 a week for 12 weeks + $2 on a second chain;
-  // T-bill forgone at 4% over the horizon; hands-on hours from the plan's own step times.
   function verdictOf(row, ticket, share) {
     var weeks = DATA.verdict_params.weeks;
     var slice = row.implied_value_usd * share * (ticket / (row.tvl_usd + ticket));
@@ -142,9 +135,7 @@
     return node;
   }
 
-  // The farm plan is the same derivation main.ts writes to board.json: category, chains, TVL and
-  // age decide the action and the hold, the ticket decides the capital, and every cost and time
-  // is stated on the step. No name is special-cased.
+  // The farm plan mirrors main.ts: category, chains, TVL, age and ticket decide it.
   function chainOf(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
   function holdDaysFor(age) {
     if (age === null || age === undefined) return 30;
@@ -363,7 +354,7 @@
       el('p', { class: 'sub', text: 'A term is kept only if it lowers the held-out miss in both tests: leave-one-out, and walk-forward, where tokens listed earlier price those listed later. The tables print what the tests returned, including the terms that failed.' }),
       el('div', { class: 'ev-grid' },
         ladderTable('Value if a token launches — typical miss, ' + v.peers + ' traded tokens',
-          'The flat median multiple is the baseline. The size curve is the only term that lowers the miss in both tests.',
+          'The flat median multiple is the baseline. The size curve and chain count are the terms that lower the miss in both tests; the OLS fit is shown, not used.',
           ['Term, added in order', 'Leave-one-out', 'Walk-forward', ''],
           valueRows),
         ladderTable('Token odds — Brier score, ' + o.peers + ' peers',
@@ -381,7 +372,7 @@
           ['Years listed', 'Peers', 'Record a token'],
           recordRows)
       ),
-      el('p', { class: 'note', text: 'Fitted, ± bootstrap s.e. (100 refits): multiple at $100M TVL ×' + Math.exp(fit.intercept).toFixed(2) + ' ± ' + (Math.exp(fit.intercept) * v.bootstrap.interceptSe).toFixed(2) + '; size slope ' + fit.sizeSlope.toFixed(2) + ' ± ' + v.bootstrap.sizeSe.toFixed(2) + '. Odds in logits: ' + o.fit.intercept.toFixed(2) + ' + ' + o.fit.yearsCoef.toFixed(2) + ' × years listed. Growth, age, chain count and the category effect were tested and did not lower the held-out miss in both tests, so they are shown above, not used — the model refuses a term the data does not support.' })
+      el('p', { class: 'note', text: 'Fitted, ± bootstrap s.e. (100 refits): multiple at $100M TVL ×' + Math.exp(fit.intercept).toFixed(2) + ' ± ' + (Math.exp(fit.intercept) * v.bootstrap.interceptSe).toFixed(2) + '; size slope ' + fit.sizeSlope.toFixed(2) + ' ± ' + v.bootstrap.sizeSe.toFixed(2) + '; chain slope ' + fit.chainCoef.toFixed(2) + ' ± ' + v.bootstrap.chainSe.toFixed(2) + '. Odds in logits: ' + o.fit.intercept.toFixed(2) + ' + ' + o.fit.yearsCoef.toFixed(2) + ' × years listed. Growth, age and the category effect were tested and did not lower the held-out miss in both tests, so they are shown above, not used; chain count did, so value uses the size curve and chain count. The curve is fitted by Huber robust regression (c=' + v.estimator.c + ', the standard constant, not tuned): OLS on this curve misses ×' + v.estimator.ols.loo.toFixed(2) + ' / ×' + v.estimator.ols.walkForward.toFixed(2) + '; other constants ' + v.estimator.sensitivity.map(function (s) { return 'c=' + s.c + ' ×' + s.loo.toFixed(2) + '/×' + s.walkForward.toFixed(2); }).join(', ') + '.' })
     );
   }
 
@@ -400,7 +391,7 @@
       var y = top + i * rowH;
       var w = Math.max(2, (d.med / max) * (W - left - right));
       var label = svgEl('text', { x: left - 8, y: y + 13, 'text-anchor': 'end', 'font-size': 11 });
-      label.textContent = d.c.length > 20 ? d.c.slice(0, 19) + '…' : d.c;
+      label.textContent = d.c.length > 17 ? d.c.slice(0, 16) + '…' : d.c;
       svg.appendChild(label);
       svg.appendChild(svgEl('rect', { x: left, y: y + 3, width: w, height: 12, fill: '#e8a33d' }));
       var val = svgEl('text', { x: left + w + 8, y: y + 13, 'font-size': 11, class: 'bar-value' });
@@ -696,7 +687,7 @@
     } else {
       compSection = el('section', { class: 'detail-section' },
         el('h3', { text: 'Nearest priced peers — their tokens trade' }),
-        el('p', { class: 'sub', text: 'No live-token protocol in this category trades yet, so the multiple comes from the fitted size curve alone.' })
+        el('p', { class: 'sub', text: 'No live-token protocol in this category trades yet, so the multiple comes from the fitted size curve and chain count.' })
       );
     }
     var netRows = [0.035, 0.07, 0.10, 0.14].map(function (share) {
@@ -736,13 +727,14 @@
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'Fitted multiple at $100M TVL' }), el('b', { class: 'num', text: '×' + Math.exp(fit.intercept).toFixed(3) })),
         el('div', null, el('span', { text: 'Size curve, ln(TVL/$100M) × ' + fit.sizeSlope.toFixed(2) }), el('b', { class: 'num', text: '×' + Math.pow(row.tvl_usd / 1e8, fit.sizeSlope).toFixed(3) })),
+        el('div', null, el('span', { text: 'Chain count, ln(chains) × ' + fit.chainCoef.toFixed(2) }), el('b', { class: 'num', text: '×' + Math.pow(Math.max(1, (row.chains || []).length), fit.chainCoef).toFixed(3) })),
         el('div', null, el('span', { text: 'Fitted multiple for this row' }), el('b', { class: 'num', text: fmtMult(multiple) })),
         el('div', null, el('span', { text: 'Launch value' }), el('b', { class: 'num', text: fmtUsd(row.launch_value_usd) })),
         el('div', null, el('span', { text: 'Years with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Token odds, from the peers’ record' }), el('b', { class: 'num', text: fmtOdds(row.token_odds) })),
         el('div', { class: 'total' }, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Tested, not used: the category effect, 7-day growth, age and chain count. None of them lowered the held-out miss in both tests, so the model uses the size curve alone for value and years listed alone for odds. The full tables are in the evidence section.' })
+      el('p', { class: 'sub', text: 'Tested, not used: the category effect, 7-day growth and age. None of them lowered the held-out miss in both tests; chain count did, so the model uses the size curve and chain count for value and years listed alone for odds. The full tables are in the evidence section.' })
     ));
     dialog.appendChild(compSection);
     dialog.appendChild(el('section', { class: 'detail-section' },
