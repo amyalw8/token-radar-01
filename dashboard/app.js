@@ -1,14 +1,14 @@
-// Token Radar's plain dashboard, radar-4. Reads window.RADAR (written beside dashboard/
-// by main.ts) and renders the board, the 758-protocol ledger, the held-out validation
-// tables, and a per-protocol detail drawer. No network. The page recomputes each row, so
-// the code and board.json are visibly the same arithmetic.
+// Token Radar's dashboard, radar-5. Reads window.RADAR (written beside dashboard/ by
+// main.ts) and renders the board, the 758-protocol ledger, validation tables, and a
+// per-protocol detail drawer. No network. The page recomputes each row, so the code and
+// board.json are visibly the same arithmetic.
 (function () {
   'use strict';
 
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, verdict: 'all', ticket: DATA.verdict_params.ticket, share: DATA.verdict_params.share };
+  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, verdict: 'all', ticket: 'best', share: DATA.verdict_params.share };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -73,10 +73,15 @@
     var x = [];
     for (var i = 0; i < terms.length; i++) {
       var t = terms[i];
+      if (t === 'category') continue; // offset, added below — not a linear term
       x.push(t === 'years' ? age / 365 : t === 'size' ? f.size : t === 'growth' ? f.growth : f.chains);
     }
     var z = fit.w[0];
     for (var j = 0; j < x.length; j++) z += fit.w[j + 1] * ((x[j] - fit.mean[j]) / fit.sd[j]);
+    if (terms.indexOf('category') >= 0) {
+      var offs = DATA.odds.catOffsets || [];
+      for (var k = 0; k < offs.length; k++) if (offs[k].category === (row.category || 'Other')) { z += offs[k].offset; break; }
+    }
     z = Math.max(-30, Math.min(30, z));
     return 1 / (1 + Math.exp(-z));
   }
@@ -94,6 +99,9 @@
     }
     return ('0000000' + h.toString(16)).slice(-8);
   }
+
+  // 'best' means the row's own ticket: the one that maximises its net per hour.
+  function ticketFor(r) { return state.ticket === 'best' ? r.ticket_usd : state.ticket; }
 
   function verdictOf(row, ticket, share) {
     var weeks = DATA.verdict_params.weeks;
@@ -264,7 +272,7 @@
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Top implied value' }), el('b', { text: fmtUsd(DATA.rows[0].implied_value_usd) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Worth farming, $5,000 ticket' }), el('b', { text: DATA.verdict_counts.farm + ' of ' + DATA.board_size }))
+        el('div', { class: 'fact' }, el('span', { text: 'Worth farming, best ticket per row' }), el('b', { text: DATA.verdict_counts.farm + ' of ' + DATA.board_size }))
       )
     );
   }
@@ -272,14 +280,15 @@
   function kpis() {
     var v = DATA.value;
     var o = DATA.odds;
-    var wf = v.ladder.filter(function (r) { return r.term.indexOf('size curve') >= 0; })[0];
-    var wfOdds = o.ladder.filter(function (r) { return r.term.indexOf('years listed') >= 0; })[0];
+    var lastKept = function (ladder) { var k = null; ladder.forEach(function (r) { if (r.kept) k = r; }); return k; };
+    var wf = lastKept(v.ladder);
+    var wfOdds = lastKept(o.ladder);
     return el('section', { class: 'kpis six', 'aria-label': 'Board summary' },
       el('div', { class: 'kpi' }, el('span', { text: 'Out-of-sample miss, walk-forward' }), el('b', { text: '×' + wf.walkForward.toFixed(2) }), el('span', { text: 'vs ×' + v.baselineMiss.walkForward.toFixed(2) + ' flat' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Is the printed range honest?' }), el('b', { text: Math.round(v.coverage.wfP25P75 * 100) + '% · ' + Math.round(v.coverage.wfP10P90 * 100) + '%' }), el('span', { text: 'inside P25–P75 · P10–P90 (stated 50% · 80%)' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Token odds vs base rate, Brier' }), el('b', { text: wfOdds.walkForward.toFixed(3) }), el('span', { text: 'vs ' + o.baselineBrier.walkForward.toFixed(3) + ' base rate' })),
-      el('div', { class: 'kpi' }, el('span', { text: 'Terms that survived both tests' }), el('b', { text: v.keptTerms.length + ' of 5 · ' + o.keptTerms.length + ' of 4' }), el('span', { text: 'value model · odds model; the rest are shown below, not used' })),
-      el('div', { class: 'kpi' }, el('span', { text: 'Worth farming, $5,000 ticket' }), el('b', { text: DATA.verdict_counts.farm + ' of ' + DATA.board_size }), el('span', { text: 'net beats $25 an hour; ' + DATA.verdict_counts.marginal + ' marginal, ' + DATA.verdict_counts.skip + ' skip' })),
+      el('div', { class: 'kpi' }, el('span', { text: 'Terms that survived both tests' }), el('b', { text: v.keptTerms.length + ' of 5 · ' + o.keptTerms.length + ' of 5' }), el('span', { text: 'value model · odds model; the rest are shown below, not used' })),
+      el('div', { class: 'kpi' }, el('span', { text: 'Worth farming, best ticket per row' }), el('b', { text: DATA.verdict_counts.farm + ' of ' + DATA.board_size }), el('span', { text: 'net beats $25 an hour; ' + DATA.verdict_counts.marginal + ' marginal, ' + DATA.verdict_counts.skip + ' skip' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Watchlist ranked' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('span', { text: 'plus ' + DATA.early_size + ' pre-token protocols it leaves out' }))
     );
   }
@@ -358,7 +367,7 @@
           ['Term, added in order', 'Leave-one-out', 'Walk-forward', ''],
           valueRows),
         ladderTable('Token odds — Brier score, ' + o.peers + ' peers',
-          'The base rate is the baseline. Years listed is the only term that lowers the Brier score in both tests.',
+          'The base rate is the baseline. Years listed and the category record lower the Brier score in both tests.',
           ['Term, added in order', 'Ten-fold', 'Walk-forward', 'Called right', ''],
           oddsRows)
       ),
@@ -372,7 +381,7 @@
           ['Years listed', 'Peers', 'Record a token'],
           recordRows)
       ),
-      el('p', { class: 'note', text: 'Fitted, ± bootstrap s.e. (100 refits): multiple at $100M TVL ×' + Math.exp(fit.intercept).toFixed(2) + ' ± ' + (Math.exp(fit.intercept) * v.bootstrap.interceptSe).toFixed(2) + '; size slope ' + fit.sizeSlope.toFixed(2) + ' ± ' + v.bootstrap.sizeSe.toFixed(2) + '; chain slope ' + fit.chainCoef.toFixed(2) + ' ± ' + v.bootstrap.chainSe.toFixed(2) + '. Odds in logits: ' + o.fit.intercept.toFixed(2) + ' + ' + o.fit.yearsCoef.toFixed(2) + ' × years listed. Growth, age and the category effect were tested and did not lower the held-out miss in both tests, so they are shown above, not used; chain count did, so value uses the size curve and chain count. The curve is fitted by Huber robust regression (c=' + v.estimator.c + ', the standard constant, not tuned): OLS on this curve misses ×' + v.estimator.ols.loo.toFixed(2) + ' / ×' + v.estimator.ols.walkForward.toFixed(2) + '; other constants ' + v.estimator.sensitivity.map(function (s) { return 'c=' + s.c + ' ×' + s.loo.toFixed(2) + '/×' + s.walkForward.toFixed(2); }).join(', ') + '.' })
+      el('p', { class: 'note', text: 'Fitted, ± bootstrap s.e. (100 refits): multiple at $100M TVL ×' + Math.exp(fit.intercept).toFixed(2) + ' ± ' + (Math.exp(fit.intercept) * v.bootstrap.interceptSe).toFixed(2) + '; size slope ' + fit.sizeSlope.toFixed(2) + ' ± ' + v.bootstrap.sizeSe.toFixed(2) + '; chain slope ' + fit.chainCoef.toFixed(2) + ' ± ' + v.bootstrap.chainSe.toFixed(2) + '. Odds in logits: ' + o.fit.intercept.toFixed(2) + ' + ' + o.fit.yearsCoef.toFixed(2) + ' × years listed + category record, shrunk toward the base rate (k=20; Lending +0.82, Dexs +0.57, Risk Curators −1.23). Size, growth and chains were tested after the category term and did not lower the Brier score in both tests; the value model still rejects the category effect, growth and age — value uses the size curve and chain count. The curve is fitted by Huber robust regression (c=' + v.estimator.c + ', the standard constant, not tuned): OLS on this curve misses ×' + v.estimator.ols.loo.toFixed(2) + ' / ×' + v.estimator.ols.walkForward.toFixed(2) + '; other constants ' + v.estimator.sensitivity.map(function (s) { return 'c=' + s.c + ' ×' + s.loo.toFixed(2) + '/×' + s.walkForward.toFixed(2); }).join(', ') + '.' })
     );
   }
 
@@ -456,7 +465,7 @@
       if (state.category !== 'all' && r.category !== state.category) return false;
       if (state.chain !== 'all' && !(r.chains || []).includes(state.chain)) return false;
       if (state.verdict !== 'all') {
-        var v = verdictOf(r, state.ticket, state.share);
+        var v = verdictOf(r, ticketFor(r), state.share);
         if (v.verdict !== state.verdict.toUpperCase()) return false;
       }
       if (!q) return true;
@@ -474,7 +483,7 @@
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'odds') { av = a.token_odds; bv = b.token_odds; }
       else if (key === 'launch') { av = a.launch_value_usd; bv = b.launch_value_usd; }
-      else if (key === 'net') { av = verdictOf(a, state.ticket, state.share).netPerHour; bv = verdictOf(b, state.ticket, state.share).netPerHour; }
+      else if (key === 'net') { av = verdictOf(a, ticketFor(a), state.share).netPerHour; bv = verdictOf(b, ticketFor(b), state.share).netPerHour; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -504,9 +513,10 @@
       return el('button', { type: 'button', 'aria-pressed': state.verdict === v ? 'true' : 'false', text: label, onclick: function () { state.verdict = v; writeHash(); render(); } });
     };
     var ticketSel = el('select', { id: 'ticket', 'aria-label': 'Farm ticket' },
-      [1000, 5000, 25000].map(function (t) { return el('option', { value: String(t), text: '$' + t.toLocaleString('en-US') + ' ticket', selected: t === state.ticket ? 'selected' : null }); })
+      [el('option', { value: 'best', text: 'Best ticket per row', selected: state.ticket === 'best' ? 'selected' : null })].concat(
+      [1000, 5000, 25000].map(function (t) { return el('option', { value: String(t), text: '$' + t.toLocaleString('en-US') + ' ticket', selected: t === state.ticket ? 'selected' : null }); }))
     );
-    ticketSel.addEventListener('change', function () { state.ticket = parseInt(ticketSel.value, 10); render(); });
+    ticketSel.addEventListener('change', function () { state.ticket = ticketSel.value === 'best' ? 'best' : parseInt(ticketSel.value, 10); render(); });
     var shareSel = el('select', { id: 'share', 'aria-label': 'Drop share' },
       [0.035, 0.07, 0.10, 0.14].map(function (s) { return el('option', { value: String(s), text: (s * 100).toFixed(1) + '% drop share', selected: s === state.share ? 'selected' : null }); })
     );
@@ -551,7 +561,7 @@
     list.forEach(function (r) {
       var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
-      var v = verdictOf(r, state.ticket, state.share);
+      var v = verdictOf(r, ticketFor(r), state.share);
       var tr = el('tr', {
         'data-selected': state.selected === r.slug ? 'true' : 'false',
         tabindex: '0',
@@ -661,11 +671,14 @@
     state.selected = slug;
     writeHash();
     dialog.textContent = '';
-    var steps = farmSteps(row, state.ticket);
+    var steps = farmSteps(row, ticketFor(row));
     var rec = recompute(row);
-    var v = verdictOf(row, state.ticket, state.share);
+    var v = verdictOf(row, ticketFor(row), state.share);
     var fit = DATA.value.fit;
     var f = featuresOf(row);
+    var catOff = 0;
+    var offs = DATA.odds.catOffsets || [];
+    for (var oi = 0; oi < offs.length; oi++) if (offs[oi].category === (row.category || 'Other')) { catOff = offs[oi].offset; break; }
     var multiple = Math.exp(logMultipleOf(row));
     var comps = DATA.live.filter(function (l) { return l.category === row.category; }).slice(0, 5);
     var compSection;
@@ -731,27 +744,28 @@
         el('div', null, el('span', { text: 'Fitted multiple for this row' }), el('b', { class: 'num', text: fmtMult(multiple) })),
         el('div', null, el('span', { text: 'Launch value' }), el('b', { class: 'num', text: fmtUsd(row.launch_value_usd) })),
         el('div', null, el('span', { text: 'Years with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
+        el('div', null, el('span', { text: 'Category record, ' + (row.category || 'Other') }), el('b', { class: 'num', text: (catOff >= 0 ? '+' : '') + catOff.toFixed(2) + ' log-odds' })),
         el('div', null, el('span', { text: 'Token odds, from the peers’ record' }), el('b', { class: 'num', text: fmtOdds(row.token_odds) })),
         el('div', { class: 'total' }, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Tested, not used: the category effect, 7-day growth and age. None of them lowered the held-out miss in both tests; chain count did, so the model uses the size curve and chain count for value and years listed alone for odds. The full tables are in the evidence section.' })
+      el('p', { class: 'sub', text: 'Tested, not used for value: the category effect, 7-day growth and age. None lowered the held-out miss in both tests; chain count did, so value uses the size curve and chain count. Odds use years listed and the category record — the category effect failed as a value term but passes as an odds term, shrunk toward the base rate. The full tables are in the evidence section.' })
     ));
     dialog.appendChild(compSection);
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm verdict — ' + v.verdict }),
       el('div', { class: 'equation' },
-        el('div', null, el('span', { text: 'Ticket · drop share · horizon' }), el('b', { class: 'num', text: '$' + state.ticket.toLocaleString('en-US') + ' · ' + (state.share * 100).toFixed(1) + '% · ' + DATA.verdict_params.weeks + ' wk' })),
+        el('div', null, el('span', { text: 'Ticket · drop share · horizon' }), el('b', { class: 'num', text: '$' + ticketFor(row).toLocaleString('en-US') + ' · ' + (state.share * 100).toFixed(1) + '% · ' + DATA.verdict_params.weeks + ' wk' })),
         el('div', null, el('span', { text: 'Expected slice of the drop' }), el('b', { class: 'num', text: fmtMoney(v.slice) })),
         el('div', null, el('span', { text: 'Fees ($3 setup + $8 deposit + $2 a week)' }), el('b', { class: 'num', text: '−' + fmtMoney(v.fees) })),
         el('div', null, el('span', { text: 'T-bill forgone, 4% over ' + DATA.verdict_params.weeks + ' weeks' }), el('b', { class: 'num', text: '−' + fmtMoney(v.tbill) })),
         el('div', null, el('span', { text: 'Hands-on time' }), el('b', { class: 'num', text: v.hours.toFixed(2) + ' h' })),
         el('div', { class: 'total' }, el('span', { text: 'Net · net per hour' }), el('b', { class: 'num', text: fmtMoney(v.net) + ' · ' + fmtMoney(v.netPerHour) + '/h' }))
       ),
-      el('p', { class: 'sub', text: 'FARM clears $' + DATA.verdict_params.farmPerHour + ' an hour; MARGINAL clears $0; the rest are SKIP. The same money in a 4% T-bill earns ' + fmtMoney(state.ticket * 0.04 * DATA.verdict_params.weeks / 52) + ' over ' + DATA.verdict_params.weeks + ' weeks — the farm has to beat that, not just break even on fees.' }),
+      el('p', { class: 'sub', text: 'FARM clears $' + DATA.verdict_params.farmPerHour + ' an hour; MARGINAL clears $0; the rest are SKIP. The same money in a 4% T-bill earns ' + fmtMoney(ticketFor(row) * 0.04 * DATA.verdict_params.weeks / 52) + ' over ' + DATA.verdict_params.weeks + ' weeks — the farm has to beat that, not just break even on fees.' }),
       netTable
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
-      el('h3', { text: 'Farm plan — $' + state.ticket.toLocaleString('en-US') + ' ticket' }),
+      el('h3', { text: 'Farm plan — $' + ticketFor(row).toLocaleString('en-US') + ' ticket' }),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
