@@ -1,13 +1,12 @@
-// Token Radar's dashboard, radar-6. Reads window.RADAR and renders the board, the ledger,
-// validation tables and a detail drawer. No network; the page recomputes each row, so the
-// code and board.json are visibly the same arithmetic.
+// Token Radar's dashboard, radar-7. Reads window.RADAR; no network. The page recomputes
+// each row, so the code and board.json are visibly the same arithmetic.
 (function () {
   'use strict';
 
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, verdict: 'all', ticket: 'best', share: DATA.verdict_params.share };
+  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, verdict: 'all', ticket: 'best', share: DATA.verdict_params.share, farmView: 'p25' };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -34,8 +33,8 @@
   function fmtMult(n) { return 'x' + n.toFixed(3); }
   function fmtOdds(o) { return Math.round(o * 100) + '%'; }
 
-  // Linear features. Only kept terms enter; coefficients ride in DATA.value.beta, intercept
-  // first. growthSqrt swaps the growth feature for its sign-preserving square root.
+  // Only kept terms enter; coefficients ride in DATA.value.beta, intercept first.
+  // carry is the 7-day growth relative to the value peers' median (DATA.value.carryMarket).
   function featuresOf(row) {
     var g = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
     g = Math.min(200, Math.max(-80, g));
@@ -43,6 +42,7 @@
     var size = Math.log(Math.max(1, row.tvl_usd) / 1e8);
     var chains = Math.log(Math.max(1, (row.chains || []).length));
     var growth = Math.tanh(g / 30);
+    var carry = row.change_7d === null || row.change_7d === undefined ? 0 : Math.min(25, Math.max(-25, row.change_7d - (DATA.value.carryMarket || 0))) / 100;
     return {
       size: size,
       size2: size * size,
@@ -50,7 +50,8 @@
       growth: growth,
       growthSqrt: Math.sign(growth) * Math.sqrt(Math.abs(growth)),
       age: Math.log(age + 1),
-      chains: chains
+      chains: chains,
+      carry: carry
     };
   }
   function logMultipleOf(row) {
@@ -59,7 +60,7 @@
     var pred = DATA.value.beta[0];
     for (var i = 0; i < terms.length; i++) {
       var t = terms[i];
-      pred += DATA.value.beta[i + 1] * (t === 'size' ? f.size : t === 'size2' ? f.size2 : t === 'sizeChains' ? f.sizeChains : t === 'growth' ? (DATA.value.growthSqrt ? f.growthSqrt : f.growth) : t === 'age' ? f.age : f.chains);
+      pred += DATA.value.beta[i + 1] * (t === 'size' ? f.size : t === 'size2' ? f.size2 : t === 'sizeChains' ? f.sizeChains : t === 'growth' ? (DATA.value.growthSqrt ? f.growthSqrt : f.growth) : t === 'age' ? f.age : t === 'carry' ? f.carry : f.chains);
     }
     if (DATA.value.keptTerms.indexOf('category') >= 0) {
       var eff = null;
@@ -113,7 +114,7 @@
     return ('0000000' + h.toString(16)).slice(-8);
   }
 
-  // 'best' means the row's own ticket: the one that maximises its net per hour.
+  // 'best' is the row's own ticket: the one that maximises its net per hour.
   function ticketFor(r) { return state.ticket === 'best' ? r.ticket_usd : state.ticket; }
 
   function verdictOf(row, ticket, share) {
@@ -129,6 +130,14 @@
       verdict: netPerHour >= DATA.verdict_params.farmPerHour ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP'
     };
   }
+
+  // Shown verdict: P25 value by default (the stress test); the optimistic view uses the
+  // central implied value. The counts follow the same view.
+  function verdictShown(row, ticket, share) {
+    if (state.farmView === 'p25') return verdictOf(Object.assign({}, row, { implied_value_usd: row.range_p25_usd }), ticket, share);
+    return verdictOf(row, ticket, share);
+  }
+  function countsShown() { return state.farmView === 'p25' ? DATA.verdict_counts_p25 : DATA.verdict_counts; }
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -227,6 +236,7 @@
     if (params.get('chain')) state.chain = params.get('chain');
     if (params.get('tab')) state.tab = params.get('tab');
     if (params.get('v')) state.verdict = params.get('v');
+    if (params.get('fv')) state.farmView = params.get('fv');
   }
   function writeHash() {
     var params = new URLSearchParams();
@@ -235,6 +245,7 @@
     if (state.chain !== 'all') params.set('chain', state.chain);
     if (state.tab !== 'pre-token') params.set('tab', state.tab);
     if (state.verdict !== 'all') params.set('v', state.verdict);
+    if (state.farmView !== 'p25') params.set('fv', state.farmView);
     if (state.selected) params.set('p', state.selected);
     var next = params.toString();
     if (next) window.history.replaceState(null, '', '#' + next);
@@ -285,7 +296,7 @@
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Top implied value' }), el('b', { text: fmtUsd(DATA.rows[0].implied_value_usd) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Worth farming, best ticket per row' }), el('b', { text: DATA.verdict_counts.farm + ' of ' + DATA.board_size }))
+        el('div', { class: 'fact' }, el('span', { text: 'Worth farming at P25 value' }), el('b', { text: DATA.verdict_counts_p25.farm + ' of ' + DATA.board_size }))
       )
     );
   }
@@ -298,7 +309,7 @@
       el('div', { class: 'kpi' }, el('span', { text: 'Is the printed range honest?' }), el('b', { text: Math.round(v.coverage.wfP25P75 * 100) + '% · ' + Math.round(v.coverage.wfP10P90 * 100) + '%' }), el('span', { text: 'inside P25–P75 · P10–P90 (stated 50% · 80%)' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Token odds vs base rate, Brier' }), el('b', { text: o.finalBrier.walkForward.toFixed(3) }), el('span', { text: 'vs ' + o.baselineBrier.walkForward.toFixed(3) + ' base rate · ten-fold ' + o.finalBrier.tenFold.toFixed(3) })),
       el('div', { class: 'kpi' }, el('span', { text: 'Terms that survived both tests' }), el('b', { text: v.keptTerms.length + ' of 5 · ' + o.keptTerms.length + ' of 5' }), el('span', { text: 'value · odds; the rest are shown below, not used' })),
-      el('div', { class: 'kpi' }, el('span', { text: 'Worth farming, best ticket per row' }), el('b', { text: DATA.verdict_counts.farm + ' of ' + DATA.board_size }), el('span', { text: 'net beats $25 an hour; ' + DATA.verdict_counts.marginal + ' marginal, ' + DATA.verdict_counts.skip + ' skip · ' + DATA.verdict_counts_p25.farm + ' still FARM at P25 value' })),
+      el('div', { class: 'kpi' }, el('span', { text: 'Worth farming at P25 value' }), el('b', { text: DATA.verdict_counts_p25.farm + ' of ' + DATA.board_size }), el('span', { text: 'net beats $25 an hour at the low value; ' + DATA.verdict_counts_p25.marginal + ' marginal, ' + DATA.verdict_counts_p25.skip + ' skip · ' + DATA.verdict_counts.farm + ' FARM at the central value' })),
       el('div', { class: 'kpi' }, el('span', { text: 'Watchlist ranked' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('span', { text: 'plus ' + DATA.early_size + ' pre-token protocols it leaves out' }))
     );
   }
@@ -409,13 +420,13 @@
           ['Share of real caps', 'Leave-one-out', 'Walk-forward'],
           rangeRows),
         ladderTable('The record behind the odds',
-          'Dated peers by years listed: ' + o.withToken + ' of ' + o.peers + ' record a token, more with each year listed.',
+          'Dated peers by years listed: ' + o.withToken + ' of ' + o.peers + ' record a token. The share rises with age because the record is cumulative — the 5+ band holds only ' + o.recordByYears[o.recordByYears.length - 1].peers + ' peers, so its rate moves on a few.',
           ['Years listed', 'Peers', 'Record a token'],
           recordRows)
       ),
       el('div', { class: 'ev-grid' },
-        ladderTable('Further trials, radar-6',
-          'Every trial judged on both tests. Relative size and Platt pass both and are in the odds model; Huber c=1.2 wins the fine sweep. The $1M floor excludes nothing — smallest value peer $' + (v.minPeerTvlUsd / 1e6).toFixed(1) + 'M.',
+        ladderTable('Further trials, radar-6 and radar-7',
+          'Every trial judged on both tests. Relative size and Platt pass both and are in the odds model; Huber c=1.2 wins the fine sweep; carry passes both and is in the value model. The $1M floor excludes nothing — smallest value peer $' + (v.minPeerTvlUsd / 1e6).toFixed(1) + 'M.',
           ['Trial', 'Test 1', 'Test 2', ''],
           trialRows),
         ladderTable('Held out a third and fourth way',
@@ -427,7 +438,7 @@
           ['Predicted odds', 'Peers', 'Mean predicted', 'Actually tokened'],
           relRows)
       ),
-      el('p', { class: 'note', text: 'Fit ± s.e. (100 refits): multiple at $100M TVL ×' + Math.exp(fit.intercept).toFixed(2) + ' ± ' + (Math.exp(fit.intercept) * v.bootstrap.interceptSe).toFixed(2) + '; size slope ' + fit.sizeSlope.toFixed(2) + ' ± ' + v.bootstrap.sizeSe.toFixed(2) + '; chain slope ' + fit.chainCoef.toFixed(2) + ' ± ' + v.bootstrap.chainSe.toFixed(2) + '. Odds in logits: ' + o.fit.intercept.toFixed(2) + ' + ' + o.fit.yearsCoef.toFixed(2) + ' × years + ' + o.fit.relSizeCoef.toFixed(2) + ' × relative size + category record (k=20; Lending +0.82, Dexs +0.57, Risk Curators −1.23), then Platt (a=' + o.platt.a.toFixed(2) + ', b=' + o.platt.b.toFixed(2) + '). Huber c=' + v.estimator.c + ' won the fine sweep; OLS on this curve misses ×' + v.estimator.ols.loo.toFixed(2) + ' / ×' + v.estimator.ols.walkForward.toFixed(2) + '.' })
+      el('p', { class: 'note', text: 'Fit ± s.e. (100 refits): multiple at $100M TVL ×' + Math.exp(fit.intercept).toFixed(2) + ' ± ' + (Math.exp(fit.intercept) * v.bootstrap.interceptSe).toFixed(2) + '; size slope ' + fit.sizeSlope.toFixed(2) + ' ± ' + v.bootstrap.sizeSe.toFixed(2) + '; chain slope ' + fit.chainCoef.toFixed(2) + ' ± ' + v.bootstrap.chainSe.toFixed(2) + '. Odds in logits: ' + o.fit.intercept.toFixed(2) + ' + ' + o.fit.yearsCoef.toFixed(2) + ' × years + ' + o.fit.relSizeCoef.toFixed(2) + ' × relative size + category record (k=20; Lending +0.82, Dexs +0.57, Risk Curators −1.23), then Platt (a=' + o.platt.a.toFixed(2) + ', b=' + o.platt.b.toFixed(2) + '). Launch odds are the share of dated peers like this one that have a token (ever), not a next-year chance; they rise with age because the peer record is cumulative. Huber c=' + v.estimator.c + ' won the fine sweep; OLS on this curve misses ×' + v.estimator.ols.loo.toFixed(2) + ' / ×' + v.estimator.ols.walkForward.toFixed(2) + '.' })
     );
   }
 
@@ -511,7 +522,7 @@
       if (state.category !== 'all' && r.category !== state.category) return false;
       if (state.chain !== 'all' && !(r.chains || []).includes(state.chain)) return false;
       if (state.verdict !== 'all') {
-        var v = verdictOf(r, ticketFor(r), state.share);
+        var v = verdictShown(r, ticketFor(r), state.share);
         if (v.verdict !== state.verdict.toUpperCase()) return false;
       }
       if (!q) return true;
@@ -529,7 +540,7 @@
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'odds') { av = a.token_odds; bv = b.token_odds; }
       else if (key === 'launch') { av = a.launch_value_usd; bv = b.launch_value_usd; }
-      else if (key === 'net') { av = verdictOf(a, ticketFor(a), state.share).netPerHour; bv = verdictOf(b, ticketFor(b), state.share).netPerHour; }
+      else if (key === 'net') { av = verdictShown(a, ticketFor(a), state.share).netPerHour; bv = verdictShown(b, ticketFor(b), state.share).netPerHour; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -558,6 +569,10 @@
     var verdictBtn = function (v, label) {
       return el('button', { type: 'button', 'aria-pressed': state.verdict === v ? 'true' : 'false', text: label, onclick: function () { state.verdict = v; writeHash(); render(); } });
     };
+    var farmBtn = function (fv, label) {
+      return el('button', { type: 'button', 'aria-pressed': state.farmView === fv ? 'true' : 'false', text: label, onclick: function () { state.farmView = fv; writeHash(); render(); } });
+    };
+    var vc = countsShown();
     var ticketSel = el('select', { id: 'ticket', 'aria-label': 'Farm ticket' },
       [el('option', { value: 'best', text: 'Best ticket per row', selected: state.ticket === 'best' ? 'selected' : null })].concat(
       [1000, 5000, 25000].map(function (t) { return el('option', { value: String(t), text: '$' + t.toLocaleString('en-US') + ' ticket', selected: t === state.ticket ? 'selected' : null }); }))
@@ -573,10 +588,12 @@
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), catSel),
       el('div', { class: 'field' }, el('label', { for: 'chain', text: 'Chain' }), chainSel),
       el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, tabBtn('pre-token', 'Pre-token'), tabBtn('live', 'Live token'), tabBtn('all', 'All protocols'))),
-      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Farm verdict' }), el('div', { class: 'tabs' }, verdictBtn('all', 'All ' + DATA.board_size), verdictBtn('farm', 'Farm ' + DATA.verdict_counts.farm), verdictBtn('marginal', 'Marginal ' + DATA.verdict_counts.marginal), verdictBtn('skip', 'Skip ' + DATA.verdict_counts.skip))),
+      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Farm verdict' }), el('div', { class: 'tabs' }, verdictBtn('all', 'All ' + DATA.board_size), verdictBtn('farm', 'Farm ' + vc.farm), verdictBtn('marginal', 'Marginal ' + vc.marginal), verdictBtn('skip', 'Skip ' + vc.skip))),
+      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Farm view' }), el('div', { class: 'tabs' }, farmBtn('p25', 'Conservative · P25'), farmBtn('best', 'Optimistic · central'))),
       el('div', { class: 'field' }, el('label', { for: 'ticket', text: 'Ticket' }), ticketSel),
       el('div', { class: 'field' }, el('label', { for: 'share', text: 'Drop share' }), shareSel),
-      el('span', { class: 'count', text: countText })
+      el('span', { class: 'count', text: countText }),
+      el('p', { class: 'sub', style: 'flex-basis:100%;margin:0', text: 'Verdicts default to the P25 value — the stress test: a row must clear $25 an hour even at its low value. The optimistic view uses the central implied value.' })
     );
   }
 
@@ -607,7 +624,7 @@
     list.forEach(function (r) {
       var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
-      var v = verdictOf(r, ticketFor(r), state.share);
+      var v = verdictShown(r, ticketFor(r), state.share);
       var tr = el('tr', {
         'data-selected': state.selected === r.slug ? 'true' : 'false',
         tabindex: '0',
@@ -721,6 +738,8 @@
     var rec = recompute(row);
     var v = verdictOf(row, ticketFor(row), state.share);
     var v25 = verdictOf(Object.assign({}, row, { implied_value_usd: row.range_p25_usd }), ticketFor(row), state.share);
+    var shown = state.farmView === 'p25' ? v25 : v;
+    var alt = state.farmView === 'p25' ? v : v25;
     var fit = DATA.value.fit;
     var f = featuresOf(row);
     var catOff = 0;
@@ -747,12 +766,13 @@
     } else {
       compSection = el('section', { class: 'detail-section' },
         el('h3', { text: 'Nearest priced peers — their tokens trade' }),
-        el('p', { class: 'sub', text: 'No live-token protocol in this category trades yet, so the multiple comes from the fitted size curve and chain count.' })
+        el('p', { class: 'sub', text: 'No live-token protocol in this category trades yet, so the multiple comes from the fitted size curve, chain count and carry.' })
       );
     }
+    var netRow = state.farmView === 'p25' ? Object.assign({}, row, { implied_value_usd: row.range_p25_usd }) : row;
     var netRows = [0.035, 0.07, 0.10, 0.14].map(function (share) {
       return [1000, 5000, 25000].map(function (ticket) {
-        var vv = verdictOf(row, ticket, share);
+        var vv = verdictOf(netRow, ticket, share);
         return fmtMoney(vv.net);
       });
     });
@@ -788,6 +808,7 @@
         el('div', null, el('span', { text: 'Fitted multiple at $100M TVL' }), el('b', { class: 'num', text: '×' + Math.exp(fit.intercept).toFixed(3) })),
         el('div', null, el('span', { text: 'Size curve, ln(TVL/$100M) × ' + fit.sizeSlope.toFixed(2) }), el('b', { class: 'num', text: '×' + Math.pow(row.tvl_usd / 1e8, fit.sizeSlope).toFixed(3) })),
         el('div', null, el('span', { text: 'Chain count, ln(chains) × ' + fit.chainCoef.toFixed(2) }), el('b', { class: 'num', text: '×' + Math.pow(Math.max(1, (row.chains || []).length), fit.chainCoef).toFixed(3) })),
+        DATA.value.keptTerms.indexOf('carry') >= 0 ? el('div', null, el('span', { text: '7-day growth vs the market (' + (DATA.value.carryMarket >= 0 ? '+' : '') + DATA.value.carryMarket.toFixed(1) + '%) × ' + fit.carryCoef.toFixed(2) }), el('b', { class: 'num', text: '×' + Math.exp(fit.carryCoef * f.carry).toFixed(3) })) : null,
         el('div', null, el('span', { text: 'Fitted multiple for this row' }), el('b', { class: 'num', text: fmtMult(multiple) })),
         el('div', null, el('span', { text: 'Launch value' }), el('b', { class: 'num', text: fmtUsd(row.launch_value_usd) })),
         el('div', null, el('span', { text: 'Years with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
@@ -796,19 +817,19 @@
         el('div', null, el('span', { text: 'Token odds, from the peers’ record' }), el('b', { class: 'num', text: fmtOdds(row.token_odds) })),
         el('div', { class: 'total' }, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Value uses the size curve and chain count; the category effect, growth and age were tested and did not lower the held-out miss in both tests. Odds use years listed, the category record and relative size in category, Platt-recalibrated. Full tables are in the evidence section.' })
+      el('p', { class: 'sub', text: 'Value uses the size curve, chain count and market-relative 7-day growth (carry); the category effect, raw growth and age were tested and did not lower the held-out miss in both tests. Odds use years listed, the category record and relative size in category, Platt-recalibrated. Full tables are in the evidence section.' })
     ));
     dialog.appendChild(compSection);
     dialog.appendChild(el('section', { class: 'detail-section' },
-      el('h3', { text: 'Farm verdict — ' + v.verdict }),
+      el('h3', { text: 'Farm verdict — ' + shown.verdict + (state.farmView === 'p25' ? ' (at P25 value)' : ' (at central value)') }),
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'Ticket · drop share · horizon' }), el('b', { class: 'num', text: '$' + ticketFor(row).toLocaleString('en-US') + ' · ' + (state.share * 100).toFixed(1) + '% · ' + DATA.verdict_params.weeks + ' wk' })),
-        el('div', null, el('span', { text: 'Expected slice of the drop' }), el('b', { class: 'num', text: fmtMoney(v.slice) })),
-        el('div', null, el('span', { text: 'Fees ($3 setup + $8 deposit + $2 a week)' }), el('b', { class: 'num', text: '−' + fmtMoney(v.fees) })),
-        el('div', null, el('span', { text: 'T-bill forgone, 4% over ' + DATA.verdict_params.weeks + ' weeks' }), el('b', { class: 'num', text: '−' + fmtMoney(v.tbill) })),
-        el('div', null, el('span', { text: 'Hands-on time' }), el('b', { class: 'num', text: v.hours.toFixed(2) + ' h' })),
-        el('div', { class: 'total' }, el('span', { text: 'Net · net per hour' }), el('b', { class: 'num', text: fmtMoney(v.net) + ' · ' + fmtMoney(v.netPerHour) + '/h' })),
-        el('div', null, el('span', { text: 'Conservative case: at P25 implied value' }), el('b', { class: 'num', text: fmtMoney(v25.net) + ' · ' + fmtMoney(v25.netPerHour) + '/h · ' + v25.verdict }))
+        el('div', null, el('span', { text: 'Expected slice of the drop' }), el('b', { class: 'num', text: fmtMoney(shown.slice) })),
+        el('div', null, el('span', { text: 'Fees ($3 setup + $8 deposit + $2 a week)' }), el('b', { class: 'num', text: '−' + fmtMoney(shown.fees) })),
+        el('div', null, el('span', { text: 'T-bill forgone, 4% over ' + DATA.verdict_params.weeks + ' weeks' }), el('b', { class: 'num', text: '−' + fmtMoney(shown.tbill) })),
+        el('div', null, el('span', { text: 'Hands-on time' }), el('b', { class: 'num', text: shown.hours.toFixed(2) + ' h' })),
+        el('div', { class: 'total' }, el('span', { text: 'Net · net per hour' }), el('b', { class: 'num', text: fmtMoney(shown.net) + ' · ' + fmtMoney(shown.netPerHour) + '/h' })),
+        el('div', null, el('span', { text: state.farmView === 'p25' ? 'Optimistic case: at central implied value' : 'Conservative case: at P25 implied value' }), el('b', { class: 'num', text: fmtMoney(alt.net) + ' · ' + fmtMoney(alt.netPerHour) + '/h · ' + alt.verdict }))
       ),
       el('p', { class: 'sub', text: 'FARM clears $' + DATA.verdict_params.farmPerHour + ' an hour; MARGINAL clears $0; the rest are SKIP. The same money in a 4% T-bill earns ' + fmtMoney(ticketFor(row) * 0.04 * DATA.verdict_params.weeks / 52) + ' over ' + DATA.verdict_params.weeks + ' weeks. The conservative case reprices the ticket at the P25 value — ' + DATA.verdict_counts_p25.farm + ' of ' + DATA.board_size + ' rows still clear FARM.' }),
       netTable
