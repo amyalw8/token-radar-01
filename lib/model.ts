@@ -21,7 +21,7 @@
 // Nothing here is tuned to the leaderboard. The model is fitted on the snapshot and the
 // validation tables print what the held-out tests actually returned, good or bad.
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 export type RawProtocol = {
   slug: string;
@@ -180,6 +180,40 @@ function ols(X: number[][], y: number[]): number[] {
   return beta;
 }
 
+// Huber robust regression by IRLS on the OLS start: reweight each row by
+// min(1, c * s / |r|) with s = 1.4826 * MAD of the residuals, and refit by weighted least
+// squares (rows scaled by sqrt(w)) to a fixed point. Deterministic: fixed start, fixed
+// iteration cap, no randomness. c = 1.345 is Huber's standard constant (95% efficiency at
+// the normal), chosen before the tests, not tuned to them. The value target is a median
+// miss, and a few traded tokens price at 100x the median multiple: OLS chases those
+// outliers and the median miss pays for it; Huber holds the line the median miss rewards.
+function huberFit(X: number[][], y: number[], c = 1.345, iterations = 50): number[] {
+  let beta = ols(X, y);
+  for (let it = 0; it < iterations; it++) {
+    const resid = y.map((v, i) => {
+      let pred = 0;
+      for (let j = 0; j < beta.length; j++) pred += X[i]![j]! * beta[j]!;
+      return v - pred;
+    });
+    const med = median(resid);
+    const s = 1.4826 * median(resid.map((r) => Math.abs(r - med))) || 1;
+    const Xw: number[][] = [];
+    const yw: number[] = [];
+    for (let i = 0; i < X.length; i++) {
+      const w = Math.min(1, (c * s) / Math.max(Math.abs(resid[i]!), 1e-12));
+      const sw = Math.sqrt(w);
+      Xw.push(X[i]!.map((v) => v * sw));
+      yw.push(y[i]! * sw);
+    }
+    const next = ols(Xw, yw);
+    let delta = 0;
+    for (let j = 0; j < beta.length; j++) delta = Math.max(delta, Math.abs(next[j]! - beta[j]!));
+    beta = next;
+    if (delta < 1e-10) break;
+  }
+  return beta;
+}
+
 // Logistic regression by batch gradient descent on standardised features. Fixed iteration
 // count and fixed start, so the fit is deterministic. Returns weights in standardised space
 // plus the feature means and scales, so the dashboard can score a row with the same numbers.
@@ -252,6 +286,9 @@ export type ValuePeer = {
   age: number; // ln(age_days + 1)
   chains: number; // ln(chain count)
   dated: boolean;
+  category: string; // the protocol's category: the validation must price a peer with its
+  // own category effect, not the 'Other' fallback (a bare ValuePeer carries no .category
+  // of its own, so predictLogMultiple would silently use the wrong effect).
 };
 
 function valuePeers(snap: Snapshot): ValuePeer[] {
@@ -268,6 +305,7 @@ function valuePeers(snap: Snapshot): ValuePeer[] {
         age: ageFeature(age),
         chains: chainFeature(p.chains),
         dated: age !== null,
+        category: p.category ?? 'Other',
       };
     })
     .sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
@@ -275,7 +313,8 @@ function valuePeers(snap: Snapshot): ValuePeer[] {
 
 // The fitted value model: a linear part (intercept + the kept terms) plus a shrunk category
 // effect, read off the residuals. keptTerms is a subset of ['size','category','growth','age','chains'],
-// always in that order. The linear part is fitted by OLS on [1, ...kept linear features];
+// always in that order. The linear part is fitted by Huber robust regression on
+// [1, ...kept linear features] (OLS only for the rejected-estimator comparison);
 // the category effect is the shrunk median of the residuals per category.
 export type ValueModel = {
   beta: number[]; // intercept first, then the kept linear features in ladder order
@@ -296,11 +335,11 @@ function linearFeatures(peer: ValuePeer, terms: string[]): number[] {
   return out;
 }
 
-function fitValueModel(peers: ValuePeer[], terms: string[]): ValueModel {
+function fitValueModel(peers: ValuePeer[], terms: string[], useHuber = true, huberC = 1.345): ValueModel {
   const linearTerms = terms.filter((t) => t !== 'category');
   const X = peers.map((peer) => linearFeatures(peer, linearTerms));
   const y = peers.map((peer) => peer.y);
-  const beta = ols(X, y);
+  const beta = useHuber ? huberFit(X, y, huberC) : ols(X, y);
   const residuals = peers.map((peer, i) => {
     let pred = 0;
     const row = X[i];
@@ -357,8 +396,11 @@ export type ValueValidation = {
   catEffects: { category: string; effect: number; live: number }[];
   residualQuantiles: { p10: number; p25: number; p75: number; p90: number };
   coverage: { looP25P75: number; looP10P90: number; wfP25P75: number; wfP10P90: number };
-  bootstrap: { interceptSe: number; sizeSe: number; n: number };
+  bootstrap: { interceptSe: number; sizeSe: number; chainSe: number; n: number };
   baselineMiss: { loo: number; walkForward: number };
+  // The estimator, tested the same way as the terms: the same size curve fitted by OLS,
+  // and the Huber constant's sensitivity (leave-one-out / walk-forward at each constant).
+  estimator: { name: string; c: number; ols: { loo: number; walkForward: number }; sensitivity: { c: number; loo: number; walkForward: number }[] };
 };
 
 function fitValueValidation(snap: Snapshot): { validation: ValueValidation; model: ValueModel } {
@@ -371,21 +413,21 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
   const baselineModel: ValueModel = { beta: [Math.log(flat)], terms: [], catEffect: {}, globalLogMultiple: Math.log(flat), n: peers.length };
   const baselineMiss = { loo: missOf(baselineModel, peers), walkForward: missOf(baselineModel, wfTest) };
 
-  // Leave-one-out refits are cheap (90 peers, 2-5 parameter OLS), so each ladder step is
+  // Leave-one-out refits are cheap (90 peers, 2-5 parameter Huber fits), so each ladder step is
   // tested by refitting without every peer in turn.
-  function looMiss(terms: string[]): number {
+  function looMiss(terms: string[], useHuber = true, huberC = 1.345): number {
     const misses: number[] = [];
     for (let i = 0; i < peers.length; i++) {
       const train = peers.filter((_, j) => j !== i);
-      const model = fitValueModel(train, terms);
+      const model = fitValueModel(train, terms, useHuber, huberC);
       const peer = peers[i];
       const pred = peer.p.tvl_usd * Math.exp(predictLogMultiple(model, peer));
       misses.push(Math.max(pred / peer.p.mcap_usd!, peer.p.mcap_usd! / pred));
     }
     return median(misses);
   }
-  function wfMiss(terms: string[]): number {
-    return missOf(fitValueModel(wfTrain, terms), wfTest);
+  function wfMiss(terms: string[], useHuber = true, huberC = 1.345): number {
+    return missOf(fitValueModel(wfTrain, terms, useHuber, huberC), wfTest);
   }
 
   const ladder: ValueLadderRow[] = [];
@@ -412,6 +454,14 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
       prevWf = wf;
     }
   }
+
+  // The estimator, tested the same way as the terms: the same size curve fitted by OLS
+  // instead of Huber, shown in the ladder and not used; and the Huber constant's
+  // sensitivity, so the standard constant's choice is auditable, not tuned.
+  const olsLoo = looMiss(['size'], false);
+  const olsWf = wfMiss(['size'], false);
+  ladder.splice(2, 0, { term: 'OLS fit of the same curve — rejected estimator', loo: olsLoo, walkForward: olsWf, kept: false });
+  const sensitivity = [1.0, 2.0, 3.0].map((c) => ({ c, loo: looMiss(['size'], true, c), walkForward: wfMiss(['size'], true, c) }));
 
   const model = fitValueModel(peers, keptTerms);
   // Ranges from the walk-forward residuals of the final model: how far the real caps sat
@@ -455,6 +505,7 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
   const rng = mulberry32(20261114);
   const bootIntercepts: number[] = [];
   const bootSizes: number[] = [];
+  const bootChains: number[] = [];
   for (let b = 0; b < 100; b++) {
     const sample: ValuePeer[] = [];
     for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rng() * peers.length)]);
@@ -462,6 +513,8 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     bootIntercepts.push(m.beta[0]);
     const sizeIdx = keptTerms.filter((t) => t !== 'category').indexOf('size');
     bootSizes.push(sizeIdx >= 0 ? m.beta[sizeIdx + 1] : 0);
+    const chainIdx = keptTerms.filter((t) => t !== 'category').indexOf('chains');
+    bootChains.push(chainIdx >= 0 ? m.beta[chainIdx + 1] : 0);
   }
   function sdOf(xs: number[]): number {
     const mean = xs.reduce((a, b) => a + b, 0) / xs.length;
@@ -497,8 +550,9 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     catEffects,
     residualQuantiles,
     coverage: { looP25P75: looCoverage.p25p75, looP10P90: looCoverage.p10p90, wfP25P75: wfCoverage.p25p75, wfP10P90: wfCoverage.p10p90 },
-    bootstrap: { interceptSe: sdOf(bootIntercepts), sizeSe: sdOf(bootSizes), n: 100 },
+    bootstrap: { interceptSe: sdOf(bootIntercepts), sizeSe: sdOf(bootSizes), chainSe: sdOf(bootChains), n: 100 },
     baselineMiss,
+    estimator: { name: 'Huber robust regression', c: 1.345, ols: { loo: olsLoo, walkForward: olsWf }, sensitivity },
   };
   return { validation, model };
 }
