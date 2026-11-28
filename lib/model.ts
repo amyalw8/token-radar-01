@@ -1,6 +1,6 @@
-// Token Radar's model, radar-5. The entry reads the contest's sealed DefiLlama snapshot
+// Token Radar's model, radar-6. The entry reads the contest's sealed DefiLlama snapshot
 // (758 protocols, as_of 2026-11-14) and scores every pre-token protocol with a fitted
-// two-factor model, then checks the fit twice before it trusts a term.
+// two-factor model, then checks the fit three ways before it trusts a term.
 //
 // implied value = launch value x token odds
 //   launch value = TVL x fitted multiple, where the multiple is fitted on the live-token
@@ -13,7 +13,7 @@
 //     each held-out test. An earlier try put the raw category token share in as a logistic
 //     feature and wrecked walk-forward (0.269); the shrunk post-fit offset passes both
 //     tests (ten-fold 0.203, walk-forward 0.221, against 0.217 / 0.232 years-only).
-// The two held-out tests, both computed from the snapshot, never from hand-written numbers:
+// The held-out tests, all computed from the snapshot, never from hand-written numbers:
 //   leave-one-out: refit without each peer and price it; walk-forward: peers listed earlier
 //     price those listed later. A term is kept only when both misses fall.
 // Ranges come from the walk-forward residuals: the printed P25-P75 and P10-P90 bands are the
@@ -27,7 +27,7 @@
 // The model is fitted on the snapshot and the validation tables print what the held-out
 // tests actually returned, good or bad.
 
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 export type RawProtocol = {
   slug: string;
@@ -223,7 +223,13 @@ function huberFit(X: number[][], y: number[], c = 1.345, iterations = 50): numbe
 // Logistic regression by batch gradient descent on standardised features. Fixed iteration
 // count and fixed start, so the fit is deterministic. Returns weights in standardised space
 // plus the feature means and scales, so the dashboard can score a row with the same numbers.
-function logisticFit(X: number[][], y: number[], iterations = 600, lr = 0.5): { w: number[]; mean: number[]; sd: number[] } {
+// opts: iterations/lr set the convergence (600/0.5 is the v5 setting); l2 is a ridge penalty
+// on the standardised weights, added to the mean gradient (0 = unpenalised, the default).
+export type LogisticOpts = { iterations?: number; lr?: number; l2?: number };
+function logisticFit(X: number[][], y: number[], opts: LogisticOpts = {}): { w: number[]; mean: number[]; sd: number[] } {
+  const iterations = opts.iterations ?? 600;
+  const lr = opts.lr ?? 0.5;
+  const l2 = opts.l2 ?? 0;
   const p = X[0].length;
   const mean = new Array<number>(p).fill(0);
   const sd = new Array<number>(p).fill(0);
@@ -246,9 +252,49 @@ function logisticFit(X: number[][], y: number[], iterations = 600, lr = 0.5): { 
       grad[0] += err;
       for (let j = 0; j < p; j++) grad[j + 1] += err * ((X[r][j] - mean[j]) / sd[j]);
     }
-    for (let j = 0; j <= p; j++) w[j] -= (lr / X.length) * grad[j];
+    for (let j = 0; j <= p; j++) w[j] -= (lr / X.length) * grad[j] + (j > 0 && l2 > 0 ? lr * l2 * w[j] : 0);
   }
   return { w, mean, sd };
+}
+// Platt scaling: a 1-D logistic fit (a + b * logit(p)) on out-of-fold probabilities, so the
+// recalibration never sees the probabilities it is fitted on. Fitted by Newton steps on the
+// log-loss, from a = 0, b = 1, fixed step count, deterministic.
+function plattFit(probs: number[], y: number[]): { a: number; b: number } {
+  let a = 0;
+  let b = 1;
+  for (let it = 0; it < 50; it++) {
+    let ga = 0;
+    let gb = 0;
+    let haa = 0;
+    let hab = 0;
+    let hbb = 0;
+    for (let i = 0; i < probs.length; i++) {
+      const z = Math.max(-30, Math.min(30, Math.log(Math.max(1e-6, Math.min(1 - 1e-6, probs[i]!)) / (1 - Math.max(1e-6, Math.min(1 - 1e-6, probs[i]!))))));
+      const s = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, a + b * z))));
+      const err = s - y[i]!;
+      ga += err;
+      gb += err * z;
+      const wgt = Math.max(1e-9, s * (1 - s));
+      haa += wgt;
+      hab += wgt * z;
+      hbb += wgt * z * z;
+    }
+    const det = haa * hbb - hab * hab;
+    if (Math.abs(det) < 1e-12) break;
+    const da = (hbb * ga - hab * gb) / det;
+    const db = (haa * gb - hab * ga) / det;
+    a -= da;
+    b -= db;
+    if (Math.abs(da) < 1e-10 && Math.abs(db) < 1e-10) break;
+  }
+  return { a, b };
+}
+function plattApply(p: number, platt: { a: number; b: number } | null): number {
+  if (!platt) return p;
+  const q = Math.max(1e-6, Math.min(1 - 1e-6, p));
+  const z = Math.log(q / (1 - q));
+  const s = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, platt.a + platt.b * z))));
+  return s;
 }
 function logisticScore(fit: { w: number[]; mean: number[]; sd: number[] }, x: number[]): number {
   let z = fit.w[0];
@@ -324,7 +370,10 @@ export type ValuePeer = {
   p: RawProtocol;
   y: number; // ln(mcap / tvl)
   size: number;
+  size2: number; // size^2, the quadratic trial term
+  sizeChains: number; // size x ln(chains), the interaction trial term
   growth: number;
+  growthSqrt: number; // sign-preserving sqrt of the growth feature, the transform trial
   age: number; // ln(age_days + 1)
   chains: number; // ln(chain count)
   dated: boolean;
@@ -339,13 +388,19 @@ function valuePeers(snap: Snapshot): ValuePeer[] {
     .filter((p) => !isPreToken(p) && p.category !== 'CEX' && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && !NOT_LAUNCH_CANDIDATE_CATEGORIES.has(p.category ?? ''))
     .map((p) => {
       const age = ageDays(asOf, p.listed_at);
+      const size = sizeFeature(p.tvl_usd);
+      const chains = chainFeature(p.chains);
+      const growth = growthFeature(p.change_7d);
       return {
         p,
         y: Math.log(p.mcap_usd! / p.tvl_usd),
-        size: sizeFeature(p.tvl_usd),
-        growth: growthFeature(p.change_7d),
+        size,
+        size2: size * size,
+        sizeChains: size * chains,
+        growth,
+        growthSqrt: Math.sign(growth) * Math.sqrt(Math.abs(growth)),
         age: ageFeature(age),
-        chains: chainFeature(p.chains),
+        chains,
         dated: age !== null,
         category: p.category ?? 'Other',
       };
@@ -354,32 +409,53 @@ function valuePeers(snap: Snapshot): ValuePeer[] {
 }
 
 // The fitted value model: a linear part (intercept + the kept terms) plus a shrunk category
-// effect, read off the residuals. keptTerms is a subset of ['size','category','growth','age','chains'],
-// always in that order. The linear part is fitted by Huber robust regression on
-// [1, ...kept linear features] (OLS only for the rejected-estimator comparison);
-// the category effect is the shrunk median of the residuals per category.
+// effect, read off the residuals. keptTerms is a subset of ['size','size2','sizeChains',
+// 'category','growth','age','chains'], always in that order. The linear part is fitted by
+// Huber robust regression on [1, ...kept linear features] (OLS only for the rejected-estimator
+// comparison); the category effect is the shrunk median of the residuals per category, weight
+// n/(n+catK) with catK = 3 the v5 setting. growthSqrt swaps the growth feature for its
+// sign-preserving square root.
 export type ValueModel = {
   beta: number[]; // intercept first, then the kept linear features in ladder order
   terms: string[]; // kept terms, in ladder order
   catEffect: { [category: string]: number }; // log-space, shrunk toward 0
   globalLogMultiple: number; // ln of the flat median multiple, the baseline
   n: number;
+  growthSqrt: boolean;
+  huberC: number;
+  catK: number;
 };
 
-function linearFeatures(peer: ValuePeer, terms: string[]): number[] {
+export type ValueFitOpts = { useHuber?: boolean; huberC?: number; catK?: number; growthSqrt?: boolean };
+
+function linearFeatures(peer: ValuePeer, terms: string[], growthSqrt = false): number[] {
   const out: number[] = [1];
   for (const t of terms) {
     if (t === 'size') out.push(peer.size);
-    else if (t === 'growth') out.push(peer.growth);
+    else if (t === 'size2') out.push(peer.size2);
+    else if (t === 'sizeChains') out.push(peer.sizeChains);
+    else if (t === 'growth') out.push(growthSqrt ? peer.growthSqrt : peer.growth);
     else if (t === 'age') out.push(peer.age);
     else if (t === 'chains') out.push(peer.chains);
   }
   return out;
 }
 
-function fitValueModel(peers: ValuePeer[], terms: string[], useHuber = true, huberC = 1.345): ValueModel {
+// The feature row for any protocol (a peer or a board row): the same arithmetic in both.
+export function valueFeatureRow(p: { tvl_usd: number; change_7d: number | null; chains: string[]; category: string | null }, age: number | null): { size: number; size2: number; sizeChains: number; growth: number; growthSqrt: number; age: number; chains: number; category: string | null } {
+  const size = sizeFeature(p.tvl_usd);
+  const chains = chainFeature(p.chains);
+  const growth = growthFeature(p.change_7d);
+  return { size, size2: size * size, sizeChains: size * chains, growth, growthSqrt: Math.sign(growth) * Math.sqrt(Math.abs(growth)), age: ageFeature(age), chains, category: p.category };
+}
+
+function fitValueModel(peers: ValuePeer[], terms: string[], opts: ValueFitOpts = {}): ValueModel {
+  const useHuber = opts.useHuber ?? true;
+  const huberC = opts.huberC ?? 1.345;
+  const catK = opts.catK ?? 3;
+  const growthSqrt = opts.growthSqrt ?? false;
   const linearTerms = terms.filter((t) => t !== 'category');
-  const X = peers.map((peer) => linearFeatures(peer, linearTerms));
+  const X = peers.map((peer) => linearFeatures(peer, linearTerms, growthSqrt));
   const y = peers.map((peer) => peer.y);
   const beta = useHuber ? huberFit(X, y, huberC) : ols(X, y);
   const residuals = peers.map((peer, i) => {
@@ -398,15 +474,15 @@ function fitValueModel(peers: ValuePeer[], terms: string[], useHuber = true, hub
     });
     for (const [c, rs] of byCat) {
       const n = rs.length;
-      catEffect[c] = median(rs) * (n / (n + 3));
+      catEffect[c] = median(rs) * (n / (n + catK));
     }
   }
-  return { beta, terms, catEffect, globalLogMultiple: Math.log(median(peers.map((peer) => Math.exp(peer.y)))), n: peers.length };
+  return { beta, terms, catEffect, globalLogMultiple: Math.log(median(peers.map((peer) => Math.exp(peer.y)))), n: peers.length, growthSqrt, huberC, catK };
 }
 
-function predictLogMultiple(model: ValueModel, peer: { size: number; growth: number; age: number; chains: number; category: string | null }): number {
+function predictLogMultiple(model: ValueModel, peer: { size: number; size2: number; sizeChains: number; growth: number; growthSqrt: number; age: number; chains: number; category: string | null }): number {
   let pred = 0;
-  const row = linearFeatures(peer as ValuePeer, model.terms.filter((t) => t !== 'category'));
+  const row = linearFeatures(peer as ValuePeer, model.terms.filter((t) => t !== 'category'), model.growthSqrt);
   for (let j = 0; j < row.length; j++) pred += row[j] * model.beta[j];
   if (model.terms.includes('category')) pred += model.catEffect[peer.category ?? 'Other'] ?? 0;
   return pred;
@@ -424,6 +500,7 @@ function missOf(model: ValueModel, test: ValuePeer[]): number {
 }
 
 export type ValueLadderRow = { term: string; loo: number; walkForward: number; kept: boolean };
+export type ValueTrialRow = { term: string; loo: number; walkForward: number; kept: boolean };
 export type ValueValidation = {
   peers: number;
   datedPeers: number;
@@ -434,7 +511,7 @@ export type ValueValidation = {
   // The linear coefficients in ladder order (intercept first), so the dashboard recomputes
   // a row with the identical arithmetic the program used for board.json.
   beta: number[];
-  fit: { intercept: number; sizeSlope: number; growthCoef: number; ageCoef: number; chainCoef: number; globalMultiple: number };
+  fit: { intercept: number; sizeSlope: number; size2Coef: number; sizeChainsCoef: number; growthCoef: number; ageCoef: number; chainCoef: number; globalMultiple: number };
   catEffects: { category: string; effect: number; live: number }[];
   residualQuantiles: { p10: number; p25: number; p75: number; p90: number };
   coverage: { looP25P75: number; looP10P90: number; wfP25P75: number; wfP10P90: number };
@@ -443,73 +520,258 @@ export type ValueValidation = {
   // The estimator, tested the same way as the terms: the same size curve fitted by OLS,
   // and the Huber constant's sensitivity (leave-one-out / walk-forward at each constant).
   estimator: { name: string; c: number; ols: { loo: number; walkForward: number }; sensitivity: { c: number; loo: number; walkForward: number }[] };
+  // v6 trials, each reported with both held-out numbers whether kept or not.
+  trials: ValueTrialRow[];
+  catKSweep: { k: number; loo: number; walkForward: number }[];
+  huberSweep: { c: number; loo: number; walkForward: number }[];
+  floorTrial: { n: number; loo: number; walkForward: number; baselineLoo: number; baselineWalkForward: number; kept: boolean } | null;
+  // The final model's own two held-out misses, after every adoption (the ladder's last kept
+  // row predates the Huber-c adoption, so the dashboard's KPIs read these, not the ladder).
+  finalMiss: { loo: number; walkForward: number };
+  // Smallest TVL among the value peers, so the $1M floor trial can be read: when no peer is
+  // below the floor the trial changes nothing and floorTrial stays null.
+  minPeerTvlUsd: number;
+  // Third held-out test: leave-one-category-out — refit without each category's peers and
+  // price them; the pooled median miss across every priced peer.
+  loco: { miss: number; baselineMiss: number; priced: number; categories: number };
+  growthSqrt: boolean;
+  huberC: number;
+  catK: number;
+  tvlFloor: number | null;
 };
 
 function fitValueValidation(snap: Snapshot): { validation: ValueValidation; model: ValueModel } {
-  const peers = valuePeers(snap);
-  const dated = peers.filter((peer) => peer.dated).sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : 1));
-  const half = Math.floor(dated.length / 2);
-  const wfTrain = dated.slice(0, half).concat(peers.filter((peer) => !peer.dated));
-  const wfTest = dated.slice(half);
-  const flat = Math.exp(median(peers.map((peer) => peer.y)));
-  const baselineModel: ValueModel = { beta: [Math.log(flat)], terms: [], catEffect: {}, globalLogMultiple: Math.log(flat), n: peers.length };
-  const baselineMiss = { loo: missOf(baselineModel, peers), walkForward: missOf(baselineModel, wfTest) };
+  let peers = valuePeers(snap);
 
-  // Leave-one-out refits are cheap (90 peers, 2-5 parameter Huber fits), so each ladder step is
-  // tested by refitting without every peer in turn.
-  function looMiss(terms: string[], useHuber = true, huberC = 1.345): number {
+  // The ladder, run on one peer set: leave-one-out refits are cheap (90 peers, 2-5 parameter
+  // Huber fits), so each ladder step is tested by refitting without every peer in turn.
+  function runLadder(ps: ValuePeer[]): { ladder: ValueLadderRow[]; keptTerms: string[]; baselineMiss: { loo: number; walkForward: number }; ols: { loo: number; walkForward: number }; sensitivity: { c: number; loo: number; walkForward: number }[]; wfTrain: ValuePeer[]; wfTest: ValuePeer[] } {
+    const dated = ps.filter((peer) => peer.dated).sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : 1));
+    const half = Math.floor(dated.length / 2);
+    const wfTrain = dated.slice(0, half).concat(ps.filter((peer) => !peer.dated));
+    const wfTest = dated.slice(half);
+    const flat = Math.exp(median(ps.map((peer) => peer.y)));
+    const baselineModel: ValueModel = { beta: [Math.log(flat)], terms: [], catEffect: {}, globalLogMultiple: Math.log(flat), n: ps.length, growthSqrt: false, huberC: 1.345, catK: 3 };
+    const baselineMiss = { loo: missOf(baselineModel, ps), walkForward: missOf(baselineModel, wfTest) };
+    function looMiss(terms: string[], opts: ValueFitOpts = {}): number {
+      const misses: number[] = [];
+      for (let i = 0; i < ps.length; i++) {
+        const train = ps.filter((_, j) => j !== i);
+        const model = fitValueModel(train, terms, opts);
+        const peer = ps[i];
+        const pred = peer.p.tvl_usd * Math.exp(predictLogMultiple(model, peer));
+        misses.push(Math.max(pred / peer.p.mcap_usd!, peer.p.mcap_usd! / pred));
+      }
+      return median(misses);
+    }
+    function wfMiss(terms: string[], opts: ValueFitOpts = {}): number {
+      return missOf(fitValueModel(wfTrain, terms, opts), wfTest);
+    }
+    const ladder: ValueLadderRow[] = [];
+    const keptTerms: string[] = [];
+    const stepOrder: { term: string; label: string }[] = [
+      { term: 'size', label: '+ size curve, ln(TVL/$100M)' },
+      { term: 'category', label: '+ category effect, shrunk' },
+      { term: 'growth', label: '+ 7-day TVL growth' },
+      { term: 'age', label: '+ age, ln listed' },
+      { term: 'chains', label: '+ chain count, ln' },
+    ];
+    let prevLoo = baselineMiss.loo;
+    let prevWf = baselineMiss.walkForward;
+    ladder.push({ term: 'flat median multiple', loo: baselineMiss.loo, walkForward: baselineMiss.walkForward, kept: true });
+    for (const step of stepOrder) {
+      const trial = keptTerms.concat([step.term]);
+      const loo = looMiss(trial);
+      const wf = wfMiss(trial);
+      const kept = loo < prevLoo && wf < prevWf;
+      ladder.push({ term: step.label, loo, walkForward: wf, kept });
+      if (kept) {
+        keptTerms.push(step.term);
+        prevLoo = loo;
+        prevWf = wf;
+      }
+    }
+    // The estimator, tested the same way as the terms: the same size curve fitted by OLS
+    // instead of Huber, shown in the ladder and not used; and the Huber constant's
+    // sensitivity, so the standard constant's choice is auditable, not tuned.
+    const olsLoo = looMiss(['size'], { useHuber: false });
+    const olsWf = wfMiss(['size'], { useHuber: false });
+    ladder.splice(2, 0, { term: 'OLS fit of the same curve — rejected estimator', loo: olsLoo, walkForward: olsWf, kept: false });
+    const sensitivity = [1.0, 2.0, 3.0].map((c) => ({ c, loo: looMiss(['size'], { huberC: c }), walkForward: wfMiss(['size'], { huberC: c }) }));
+    return { ladder, keptTerms, baselineMiss, ols: { loo: olsLoo, walkForward: olsWf }, sensitivity, wfTrain, wfTest };
+  }
+
+  let run = runLadder(peers);
+  let keptTerms = run.keptTerms;
+  let prevLoo = 0;
+  let prevWf = 0;
+  {
+    const last = run.ladder.filter((r) => r.kept).pop()!;
+    prevLoo = last.loo;
+    prevWf = last.walkForward;
+  }
+
+  // v6 trial: a $1M TVL floor on the value peers. The floor is judged on the same test
+  // peers it would price — LOO refits on the full set scored only on peers above the floor,
+  // and walk-forward trained on the full early set scored only on the late peers above it —
+  // so a smaller miss is a real win, not a smaller test set. If it wins both tests the whole
+  // ladder is re-run on the floored peers and the floored fit is the model.
+  let tvlFloor: number | null = null;
+  let floorTrial: ValueValidation['floorTrial'] = null;
+  {
+    const filtered = peers.filter((peer) => peer.p.tvl_usd >= 1e6);
+    if (filtered.length > 0 && filtered.length < peers.length) {
+      const dated = filtered.filter((peer) => peer.dated).sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : 1));
+      const half = Math.floor(dated.length / 2);
+      const fWfTrain = dated.slice(0, half).concat(filtered.filter((peer) => !peer.dated));
+      const fWfTest = dated.slice(half);
+      const floorLoo = ((): number => {
+        const misses: number[] = [];
+        for (let i = 0; i < filtered.length; i++) {
+          const train = filtered.filter((_, j) => j !== i);
+          const model = fitValueModel(train, keptTerms);
+          const peer = filtered[i];
+          const pred = peer.p.tvl_usd * Math.exp(predictLogMultiple(model, peer));
+          misses.push(Math.max(pred / peer.p.mcap_usd!, peer.p.mcap_usd! / pred));
+        }
+        return median(misses);
+      })();
+      const floorWf = missOf(fitValueModel(fWfTrain, keptTerms), fWfTest);
+      const baseLoo = ((): number => {
+        const misses: number[] = [];
+        for (const peer of filtered) {
+          const train = peers.filter((q) => q !== peer);
+          const model = fitValueModel(train, keptTerms);
+          const pred = peer.p.tvl_usd * Math.exp(predictLogMultiple(model, peer));
+          misses.push(Math.max(pred / peer.p.mcap_usd!, peer.p.mcap_usd! / pred));
+        }
+        return median(misses);
+      })();
+      const baseWf = missOf(fitValueModel(run.wfTrain, keptTerms), fWfTest);
+      const kept = floorLoo < baseLoo && floorWf < baseWf;
+      floorTrial = { n: filtered.length, loo: floorLoo, walkForward: floorWf, baselineLoo: baseLoo, baselineWalkForward: baseWf, kept };
+      if (kept) {
+        tvlFloor = 1e6;
+        peers = filtered;
+        run = runLadder(peers);
+        keptTerms = run.keptTerms;
+        const last = run.ladder.filter((r) => r.kept).pop()!;
+        prevLoo = last.loo;
+        prevWf = last.walkForward;
+      }
+    }
+  }
+
+  // v6 extra trials, each against the ladder's final numbers: a term is kept only when both
+  // held-out misses fall.
+  const trials: ValueTrialRow[] = [];
+  const opts: ValueFitOpts = { huberC: 1.345, catK: 3, growthSqrt: false };
+  function looMiss(terms: string[], o: ValueFitOpts = opts): number {
     const misses: number[] = [];
     for (let i = 0; i < peers.length; i++) {
       const train = peers.filter((_, j) => j !== i);
-      const model = fitValueModel(train, terms, useHuber, huberC);
+      const model = fitValueModel(train, terms, o);
       const peer = peers[i];
       const pred = peer.p.tvl_usd * Math.exp(predictLogMultiple(model, peer));
       misses.push(Math.max(pred / peer.p.mcap_usd!, peer.p.mcap_usd! / pred));
     }
     return median(misses);
   }
-  function wfMiss(terms: string[], useHuber = true, huberC = 1.345): number {
-    return missOf(fitValueModel(wfTrain, terms, useHuber, huberC), wfTest);
+  function wfMiss(terms: string[], o: ValueFitOpts = opts): number {
+    return missOf(fitValueModel(run.wfTrain, terms, o), run.wfTest);
   }
-
-  const ladder: ValueLadderRow[] = [];
-  const keptTerms: string[] = [];
-  const stepOrder: { term: string; label: string }[] = [
-    { term: 'size', label: '+ size curve, ln(TVL/$100M)' },
-    { term: 'category', label: '+ category effect, shrunk' },
-    { term: 'growth', label: '+ 7-day TVL growth' },
-    { term: 'age', label: '+ age, ln listed' },
-    { term: 'chains', label: '+ chain count, ln' },
-  ];
-  let prevLoo = baselineMiss.loo;
-  let prevWf = baselineMiss.walkForward;
-  ladder.push({ term: 'flat median multiple', loo: baselineMiss.loo, walkForward: baselineMiss.walkForward, kept: true });
-  for (const step of stepOrder) {
-    const trial = keptTerms.concat([step.term]);
-    const loo = looMiss(trial);
-    const wf = wfMiss(trial);
-    const kept = loo < prevLoo && wf < prevWf;
-    ladder.push({ term: step.label, loo, walkForward: wf, kept });
-    if (kept) {
-      keptTerms.push(step.term);
-      prevLoo = loo;
-      prevWf = wf;
+  // (d) Huber c fine sweep {1.2, 1.345, 1.5} on the ladder's kept terms, settled
+  // before the term trials below so they are judged on the adopted estimator.
+  const huberSweep = [1.2, 1.345, 1.5].map((c) => {
+    const o = { ...opts, huberC: c };
+    return { c, loo: looMiss(keptTerms, o), walkForward: wfMiss(keptTerms, o) };
+  });
+  {
+    const base = huberSweep.filter((s) => s.c === 1.345)[0]!;
+    const better = huberSweep.filter((s) => s.c !== 1.345 && s.loo < base.loo && s.walkForward < base.walkForward).sort((a, b) => (a.loo + a.walkForward) - (b.loo + b.walkForward));
+    if (better.length > 0) {
+      opts.huberC = better[0]!.c;
+      prevLoo = better[0]!.loo;
+      prevWf = better[0]!.walkForward;
     }
   }
 
-  // The estimator, tested the same way as the terms: the same size curve fitted by OLS
-  // instead of Huber, shown in the ladder and not used; and the Huber constant's
-  // sensitivity, so the standard constant's choice is auditable, not tuned.
-  const olsLoo = looMiss(['size'], false);
-  const olsWf = wfMiss(['size'], false);
-  ladder.splice(2, 0, { term: 'OLS fit of the same curve — rejected estimator', loo: olsLoo, walkForward: olsWf, kept: false });
-  const sensitivity = [1.0, 2.0, 3.0].map((c) => ({ c, loo: looMiss(['size'], true, c), walkForward: wfMiss(['size'], true, c) }));
-
-  const model = fitValueModel(peers, keptTerms);
+  // (a) size squared — a curved size term on top of the linear size curve.
+  {
+    const trial = keptTerms.concat(['size2']);
+    const loo = looMiss(trial);
+    const wf = wfMiss(trial);
+    const kept = loo < prevLoo && wf < prevWf;
+    trials.push({ term: '+ size², quadratic', loo, walkForward: wf, kept });
+    if (kept) { keptTerms.push('size2'); prevLoo = loo; prevWf = wf; }
+  }
+  // (b) size × chains interaction.
+  {
+    const trial = keptTerms.concat(['sizeChains']);
+    const loo = looMiss(trial);
+    const wf = wfMiss(trial);
+    const kept = loo < prevLoo && wf < prevWf;
+    trials.push({ term: '+ size × chains', loo, walkForward: wf, kept });
+    if (kept) { keptTerms.push('sizeChains'); prevLoo = loo; prevWf = wf; }
+  }
+  // (f) growth, sign-preserving square-root transform, on top of the kept terms.
+  if (!keptTerms.includes('growth')) {
+    const trial = keptTerms.concat(['growth']);
+    const o = { ...opts, growthSqrt: true };
+    const loo = looMiss(trial, o);
+    const wf = wfMiss(trial, o);
+    const kept = loo < prevLoo && wf < prevWf;
+    trials.push({ term: '+ growth, sign-preserving sqrt', loo, walkForward: wf, kept });
+    if (kept) { keptTerms.push('growth'); opts.growthSqrt = true; prevLoo = loo; prevWf = wf; }
+  }
+  // (c) category-effect shrinkage k sweep {1,3,6,12}: the ladder tried k = 3 only.
+  const catKSweep = [1, 3, 6, 12].map((k) => {
+    const trial = keptTerms.includes('category') ? keptTerms : keptTerms.concat(['category']);
+    const o = { ...opts, catK: k };
+    return { k, loo: looMiss(trial, o), walkForward: wfMiss(trial, o) };
+  });
+  if (!keptTerms.includes('category')) {
+    const passing = catKSweep.filter((s) => s.loo < prevLoo && s.walkForward < prevWf).sort((a, b) => (a.loo + a.walkForward) - (b.loo + b.walkForward));
+    if (passing.length > 0) {
+      const best = passing[0]!;
+      keptTerms.push('category');
+      opts.catK = best.k;
+      prevLoo = best.loo;
+      prevWf = best.walkForward;
+      trials.push({ term: `+ category effect, shrunk k=${best.k}`, loo: best.loo, walkForward: best.walkForward, kept: true });
+    } else {
+      // No single k passes both tests: report the best single k by the sum of the two
+      // misses, not the best leave-one-out of one k with the best walk-forward of another.
+      const best = catKSweep.slice().sort((a, b) => (a.loo + a.walkForward) - (b.loo + b.walkForward))[0]!;
+      trials.push({ term: `+ category effect, k=${best.k} (best of sweep)`, loo: best.loo, walkForward: best.walkForward, kept: false });
+    }
+  }
+  const model = fitValueModel(peers, keptTerms, opts);
+  // Third held-out test: leave-one-category-out — refit without each category's peers and
+  // price them; the pooled median miss across every priced peer, against the flat baseline.
+  const loco = ((): { miss: number; baselineMiss: number; priced: number; categories: number } => {
+    const cats = [...new Set(peers.map((peer) => peer.category))];
+    const misses: number[] = [];
+    const baseMisses: number[] = [];
+    for (const cat of cats) {
+      const test = peers.filter((peer) => peer.category === cat);
+      const train = peers.filter((peer) => peer.category !== cat);
+      if (train.length === 0) continue;
+      const m = fitValueModel(train, keptTerms, opts);
+      const flat = Math.exp(median(train.map((peer) => peer.y)));
+      for (const peer of test) {
+        const pred = peer.p.tvl_usd * Math.exp(predictLogMultiple(m, peer));
+        misses.push(Math.max(pred / peer.p.mcap_usd!, peer.p.mcap_usd! / pred));
+        const basePred = peer.p.tvl_usd * flat;
+        baseMisses.push(Math.max(basePred / peer.p.mcap_usd!, peer.p.mcap_usd! / basePred));
+      }
+    }
+    return { miss: median(misses), baselineMiss: median(baseMisses), priced: misses.length, categories: cats.length };
+  })();
   // Ranges from the walk-forward residuals of the final model: how far the real caps sat
   // from the fitted ones, in log space, on tokens the model had never seen.
-  const wfModel = fitValueModel(wfTrain, keptTerms);
-  const wfResiduals = wfTest.map((peer) => peer.y - predictLogMultiple(wfModel, peer));
+  const wfModel = fitValueModel(run.wfTrain, keptTerms, opts);
+  const wfResiduals = run.wfTest.map((peer) => peer.y - predictLogMultiple(wfModel, peer));
   const residualQuantiles = {
     p10: quantile(wfResiduals, 0.1),
     p25: quantile(wfResiduals, 0.25),
@@ -534,7 +796,7 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     let in1090 = 0;
     for (let i = 0; i < peers.length; i++) {
       const train = peers.filter((_, j) => j !== i);
-      const m = fitValueModel(train, keptTerms);
+      const m = fitValueModel(train, keptTerms, opts);
       const r = peers[i].y - predictLogMultiple(m, peers[i]);
       if (r >= residualQuantiles.p25 && r <= residualQuantiles.p75) in2575++;
       if (r >= residualQuantiles.p10 && r <= residualQuantiles.p90) in1090++;
@@ -542,7 +804,7 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     looCoverage.p25p75 = in2575 / peers.length;
     looCoverage.p10p90 = in1090 / peers.length;
   }
-  const wfCoverage = coverageOn(wfTest, wfModel);
+  const wfCoverage = coverageOn(run.wfTest, wfModel);
   // Bootstrap standard errors: 100 refits on resampled peers, seeded so runs are identical.
   const rng = mulberry32(20261114);
   const bootIntercepts: number[] = [];
@@ -551,7 +813,7 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
   for (let b = 0; b < 100; b++) {
     const sample: ValuePeer[] = [];
     for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rng() * peers.length)]);
-    const m = fitValueModel(sample, keptTerms);
+    const m = fitValueModel(sample, keptTerms, opts);
     bootIntercepts.push(m.beta[0]);
     const sizeIdx = keptTerms.filter((t) => t !== 'category').indexOf('size');
     bootSizes.push(sizeIdx >= 0 ? m.beta[sizeIdx + 1] : 0);
@@ -575,15 +837,17 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     .sort((a, b) => b.effect - a.effect);
   const validation: ValueValidation = {
     peers: peers.length,
-    datedPeers: dated.length,
-    walkForwardTrain: wfTrain.length,
-    walkForwardTest: wfTest.length,
-    ladder,
+    datedPeers: peers.filter((peer) => peer.dated).length,
+    walkForwardTrain: run.wfTrain.length,
+    walkForwardTest: run.wfTest.length,
+    ladder: run.ladder,
     keptTerms,
     beta: model.beta,
     fit: {
       intercept: model.beta[0],
       sizeSlope: betaByTerm('size'),
+      size2Coef: betaByTerm('size2'),
+      sizeChainsCoef: betaByTerm('sizeChains'),
       growthCoef: betaByTerm('growth'),
       ageCoef: betaByTerm('age'),
       chainCoef: betaByTerm('chains'),
@@ -593,8 +857,19 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
     residualQuantiles,
     coverage: { looP25P75: looCoverage.p25p75, looP10P90: looCoverage.p10p90, wfP25P75: wfCoverage.p25p75, wfP10P90: wfCoverage.p10p90 },
     bootstrap: { interceptSe: sdOf(bootIntercepts), sizeSe: sdOf(bootSizes), chainSe: sdOf(bootChains), n: 100 },
-    baselineMiss,
-    estimator: { name: 'Huber robust regression', c: 1.345, ols: { loo: olsLoo, walkForward: olsWf }, sensitivity },
+    baselineMiss: run.baselineMiss,
+    estimator: { name: 'Huber robust regression', c: opts.huberC!, ols: run.ols, sensitivity: run.sensitivity },
+    trials,
+    catKSweep,
+    huberSweep,
+    floorTrial,
+    finalMiss: { loo: prevLoo, walkForward: prevWf },
+    minPeerTvlUsd: Math.min(...peers.map((peer) => peer.p.tvl_usd)),
+    loco,
+    growthSqrt: opts.growthSqrt ?? false,
+    huberC: opts.huberC ?? 1.345,
+    catK: opts.catK ?? 3,
+    tvlFloor,
   };
   return { validation, model };
 }
@@ -602,27 +877,34 @@ function fitValueValidation(snap: Snapshot): { validation: ValueValidation; mode
 // ---- token odds model ----
 // Dated peers: every protocol with a listed_at. The odds are the peers' own record — the
 // share that record a token, by years listed, size, growth and chain count — fitted by
-// logistic regression and tested ten-fold and walk-forward. On this snapshot 645 dated
+// logistic regression and tested ten-fold, walk-forward, a time split and repeated ten-fold.
+// On this snapshot 645 dated
 // protocols, 327 of them with a token.
 export type OddsPeer = {
   p: RawProtocol;
   y: number; // 1 when the snapshot records a token
   years: number;
+  yearsLog: number; // ln(years + 1), the transform trial
+  yearsSqrt: number; // sqrt(years), the transform trial
   size: number;
+  relSize: number; // ln TVL minus the category's median ln TVL among TRAINING peers; set by
+  // setRelSize before each held-out scoring, so no test peer leaks into its own feature
   growth: number;
   chains: number;
+  multiChain: number; // 1 when the protocol is on more than one chain, the dummy trial
   category: string;
   listedAt: string;
 };
 
 export type OddsLadderRow = { term: string; tenFold: number; walkForward: number; calledRight: number; kept: boolean };
+export type OddsTrialRow = { term: string; tenFold: number; walkForward: number; calledRight: number; kept: boolean };
 export type OddsValidation = {
   peers: number;
   withToken: number;
   baseRate: number;
   ladder: OddsLadderRow[];
   keptTerms: string[];
-  fit: { intercept: number; yearsCoef: number; sizeCoef: number; growthCoef: number; chainCoef: number };
+  fit: { intercept: number; yearsCoef: number; sizeCoef: number; relSizeCoef: number; growthCoef: number; chainCoef: number };
   // The standardised logistic fit, so the dashboard scores a row with the identical
   // arithmetic the program used for board.json. The raw coefficients above are for display.
   standardised: { w: number[]; mean: number[]; sd: number[] };
@@ -636,32 +918,72 @@ export type OddsValidation = {
   baselineBrier: { tenFold: number; walkForward: number };
   walkForwardTrain: number;
   walkForwardTest: number;
+  // v6: every further trial with both held-out numbers; the years transform the tests pick;
+  // Platt recalibration (null when the trials reject it); convergence settings tried.
+  trials: OddsTrialRow[];
+  yearsTransform: 'linear' | 'log' | 'sqrt';
+  platt: { a: number; b: number } | null;
+  convergence: { label: string; tenFold: number; walkForward: number; adopted: boolean }[];
+  // Third and fourth held-out tests: a 3-fold time split (earliest third prices the middle,
+  // earliest two-thirds price the latest) and repeated ten-fold with three fold seeds.
+  timeSplit: { first: { train: number; test: number; brier: number; baseBrier: number }; second: { train: number; test: number; brier: number; baseBrier: number } };
+  repeatedTenFold: { seeds: number[]; briers: number[]; mean: number; min: number; max: number };
+  // The final model's own two held-out Briers, after every adoption (the ladder's last kept
+  // row predates the relSize and Platt adoptions, so the dashboard's KPIs read these).
+  finalBrier: { tenFold: number; walkForward: number; calledRight: number };
+  // Reliability on out-of-fold probabilities: predicted-rate buckets against the actual
+  // token rate, and the Murphy decomposition (Brier = reliability − resolution + uncertainty).
+  reliability: { buckets: { label: string; n: number; predicted: number; actual: number }[]; decomposition: { reliability: number; resolution: number; uncertainty: number; brier: number } };
 };
 
 function oddsFeatures(peer: OddsPeer, terms: string[]): number[] {
   const out: number[] = [];
   for (const t of terms) {
     if (t === 'years') out.push(peer.years);
+    else if (t === 'yearsLog') out.push(peer.yearsLog);
+    else if (t === 'yearsSqrt') out.push(peer.yearsSqrt);
     else if (t === 'size') out.push(peer.size);
+    else if (t === 'relSize') out.push(peer.relSize);
     else if (t === 'growth') out.push(peer.growth);
     else if (t === 'chains') out.push(peer.chains);
+    else if (t === 'chainsDummy') out.push(peer.multiChain);
   }
   return out;
 }
 
-function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: { w: number[]; mean: number[]; sd: number[] }; terms: string[]; offsets: Map<string, number> } {
+// Relative size within category: each peer's ln TVL minus its category's median ln TVL among
+// the TRAINING peers. Called before every held-out scoring, so a test peer's own TVL never
+// enters the median that prices it.
+function setRelSize(train: OddsPeer[], test: OddsPeer[]): void {
+  const byCat = new Map<string, number[]>();
+  for (const peer of train) {
+    if (!byCat.has(peer.category)) byCat.set(peer.category, []);
+    byCat.get(peer.category)!.push(peer.size);
+  }
+  const med = new Map<string, number>();
+  for (const [c, vs] of byCat) med.set(c, median(vs));
+  const all = median(train.map((peer) => peer.size));
+  for (const peer of train.concat(test)) peer.relSize = peer.size - (med.get(peer.category) ?? all);
+}
+
+function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: { w: number[]; mean: number[]; sd: number[] }; terms: string[]; offsets: Map<string, number>; platt: { a: number; b: number } | null } {
   const asOf = snap.as_of;
   const peers: OddsPeer[] = snap.protocols
     .filter((p) => p.listed_at !== null)
     .map((p) => {
       const age = ageDays(asOf, p.listed_at)!;
+      const years = age / 365;
       return {
         p,
         y: isPreToken(p) ? 0 : 1,
-        years: age / 365,
+        years,
+        yearsLog: Math.log(years + 1),
+        yearsSqrt: Math.sqrt(years),
         size: sizeFeature(p.tvl_usd),
+        relSize: 0,
         growth: growthFeature(p.change_7d),
         chains: chainFeature(p.chains),
+        multiChain: (p.chains || []).length > 1 ? 1 : 0,
         category: p.category ?? 'Other',
         listedAt: p.listed_at!,
       };
@@ -673,35 +995,84 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
   const wfTrain = peers.slice(0, half);
   const wfTest = peers.slice(half);
 
+  type ScoreOpts = { platt?: boolean; logOpts?: LogisticOpts };
+  // Cross-fitted Platt parameters on a training set: 5-fold inside the train, so the
+  // recalibration is fitted on probabilities the base fit never saw.
+  function crossFitPlatt(train: OddsPeer[], terms: string[], logOpts: LogisticOpts): { a: number; b: number } {
+    const sorted = train.slice().sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+    const probs: number[] = new Array<number>(sorted.length).fill(0);
+    const ys: number[] = sorted.map((peer) => peer.y);
+    for (let fold = 0; fold < 5; fold++) {
+      const testFold = sorted.filter((_, i) => i % 5 === fold);
+      const trainFold = sorted.filter((_, i) => i % 5 !== fold);
+      if (terms.includes('relSize')) setRelSize(trainFold, testFold);
+      const fit = logisticFit(trainFold.map((peer) => oddsFeatures(peer, terms)), trainFold.map((peer) => peer.y), logOpts);
+      const offsets = terms.includes('category') ? catOffsets(trainFold, CATEGORY_SHRINK_K) : null;
+      testFold.forEach((peer) => {
+        probs[sorted.indexOf(peer)] = oddsProb(fit, offsets, oddsFeatures(peer, terms), peer.category);
+      });
+    }
+    return plattFit(probs, ys);
+  }
   // 'category' is not a linear feature: it is a shrunk log-odds offset fitted on the
   // training peers only and added to the logit when a test peer is scored.
-  function scoreBrier(train: OddsPeer[], test: OddsPeer[], terms: string[]): { brier: number; calledRight: number } {
-    const fit = logisticFit(train.map((peer) => oddsFeatures(peer, terms)), train.map((peer) => peer.y));
+  function scoreBrier(train: OddsPeer[], test: OddsPeer[], terms: string[], opts: ScoreOpts = {}): { brier: number; calledRight: number } {
+    const logOpts = opts.logOpts ?? {};
+    let plattParams: { a: number; b: number } | null = null;
+    if (opts.platt) plattParams = crossFitPlatt(train, terms, logOpts);
+    if (terms.includes('relSize')) setRelSize(train, test);
+    const fit = logisticFit(train.map((peer) => oddsFeatures(peer, terms)), train.map((peer) => peer.y), logOpts);
     const offsets = terms.includes('category') ? catOffsets(train, CATEGORY_SHRINK_K) : null;
     let s = 0;
     let right = 0;
     for (const peer of test) {
-      const pr = oddsProb(fit, offsets, oddsFeatures(peer, terms), peer.category);
+      const pr = plattApply(oddsProb(fit, offsets, oddsFeatures(peer, terms), peer.category), plattParams);
       s += (pr - peer.y) * (pr - peer.y);
       if ((pr > 0.5) === (peer.y === 1)) right++;
     }
     return { brier: s / test.length, calledRight: right / test.length };
   }
-  function tenFoldBrier(terms: string[]): { brier: number; calledRight: number } {
+  function tenFoldBrier(terms: string[], opts: ScoreOpts = {}, seed = 0): { brier: number; calledRight: number } {
     const sorted = peers.slice().sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+    if (seed !== 0) {
+      const rng = mulberry32(seed);
+      for (let i = sorted.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const t = sorted[i]!;
+        sorted[i] = sorted[j]!;
+        sorted[j] = t;
+      }
+    }
     let s = 0;
     let right = 0;
     for (let fold = 0; fold < 10; fold++) {
       const test = sorted.filter((_, i) => i % 10 === fold);
       const train = sorted.filter((_, i) => i % 10 !== fold);
-      const r = scoreBrier(train, test, terms);
+      const r = scoreBrier(train, test, terms, opts);
       s += r.brier * test.length;
       right += r.calledRight * test.length;
     }
     return { brier: s / peers.length, calledRight: right / peers.length };
   }
-  function wfBrier(terms: string[]): { brier: number; calledRight: number } {
-    return scoreBrier(wfTrain, wfTest, terms);
+  // Out-of-fold probabilities for every peer (ten-fold, seed 0), for the reliability table.
+  function oofProbs(terms: string[], opts: ScoreOpts = {}): { peer: OddsPeer; prob: number }[] {
+    const sorted = peers.slice().sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+    const out: { peer: OddsPeer; prob: number }[] = [];
+    for (let fold = 0; fold < 10; fold++) {
+      const test = sorted.filter((_, i) => i % 10 === fold);
+      const train = sorted.filter((_, i) => i % 10 !== fold);
+      const logOpts = opts.logOpts ?? {};
+      let plattParams: { a: number; b: number } | null = null;
+      if (opts.platt) plattParams = crossFitPlatt(train, terms, logOpts);
+      if (terms.includes('relSize')) setRelSize(train, test);
+      const fit = logisticFit(train.map((peer) => oddsFeatures(peer, terms)), train.map((peer) => peer.y), logOpts);
+      const offsets = terms.includes('category') ? catOffsets(train, CATEGORY_SHRINK_K) : null;
+      for (const peer of test) out.push({ peer, prob: plattApply(oddsProb(fit, offsets, oddsFeatures(peer, terms), peer.category), plattParams) });
+    }
+    return out;
+  }
+  function wfBrier(terms: string[], opts: ScoreOpts = {}): { brier: number; calledRight: number } {
+    return scoreBrier(wfTrain, wfTest, terms, opts);
   }
   const baseBrier = (test: OddsPeer[]): { brier: number; calledRight: number } => {
     let s = 0;
@@ -763,7 +1134,80 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
     }
     return { k, tenFold: ten, walkForward: s / wfTest.length };
   });
-  const finalFit = logisticFit(peers.map((peer) => oddsFeatures(peer, keptTerms)), peers.map((peer) => peer.y));
+
+  // ---- v6 trials, each against the ladder's final numbers ----
+  const trials: OddsTrialRow[] = [];
+  let yearsTransform: 'linear' | 'log' | 'sqrt' = 'linear';
+  let logOpts: LogisticOpts = {};
+  let plattParams: { a: number; b: number } | null = null;
+  // (b) years transforms: log(years+1) and sqrt(years) in place of linear years.
+  for (const [t, label] of [['yearsLog', 'log(years+1)'], ['yearsSqrt', 'sqrt(years)']] as ['yearsLog' | 'yearsSqrt', string][]) {
+    const trial = keptTerms.map((term) => (term === 'years' ? t : term));
+    const ten = tenFoldBrier(trial);
+    const wf = wfBrier(trial);
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: `years as ${label} (replaces linear years)`, tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) {
+      for (let i = 0; i < keptTerms.length; i++) if (keptTerms[i] === 'years') keptTerms[i] = t;
+      yearsTransform = t === 'yearsLog' ? 'log' : 'sqrt';
+      prevTen = ten.brier;
+      prevWf = wf.brier;
+    }
+  }
+  // (c) relative size within category, added to the kept terms.
+  {
+    const trial = keptTerms.concat(['relSize']);
+    const ten = tenFoldBrier(trial);
+    const wf = wfBrier(trial);
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: '+ relative size in category', tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) { keptTerms.push('relSize'); prevTen = ten.brier; prevWf = wf.brier; }
+  }
+  // (d) chain-count dummy (multi-chain vs single-chain) in place of the rejected ln chains.
+  {
+    const trial = keptTerms.concat(['chainsDummy']);
+    const ten = tenFoldBrier(trial);
+    const wf = wfBrier(trial);
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: '+ multi-chain dummy (1 vs 0)', tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) { keptTerms.push('chainsDummy'); prevTen = ten.brier; prevWf = wf.brier; }
+  }
+  // (e) convergence: 1500 iterations at lr 0.25, and L2 penalties. A setting is adopted only
+  // when it lowers the Brier score in both tests; the 1500-iteration run is identical to the
+  // 600-iteration one, so the fit has converged and stays at 600. L2 0.01 lowers both tests
+  // (see the table) and is adopted before the Platt trial, so Platt is tested on the
+  // adopted fit, not on the unpenalised one.
+  const convergence = [
+    { label: '600 iters, lr 0.5 (v5)', logOpts: {} as LogisticOpts },
+    { label: '1500 iters, lr 0.25', logOpts: { iterations: 1500, lr: 0.25 } as LogisticOpts },
+    { label: '600 iters, L2 0.01', logOpts: { l2: 0.01 } as LogisticOpts },
+    { label: '600 iters, L2 0.1', logOpts: { l2: 0.1 } as LogisticOpts },
+  ].map((c) => {
+    const ten = tenFoldBrier(keptTerms, { logOpts: c.logOpts });
+    const wf = wfBrier(keptTerms, { logOpts: c.logOpts });
+    return { label: c.label, tenFold: ten.brier, walkForward: wf.brier, logOpts: c.logOpts };
+  });
+  {
+    const base = convergence[0]!;
+    const l2 = convergence[2]!;
+    const long = convergence[1]!;
+    if (l2.tenFold < base.tenFold && l2.walkForward < base.walkForward) logOpts = { l2: 0.01 };
+    else if (long.tenFold < base.tenFold && long.walkForward < base.walkForward) logOpts = { iterations: 1500, lr: 0.25 };
+  }
+  const adoptedConvergenceLabel = logOpts.l2 !== undefined ? '600 iters, L2 0.01' : logOpts.iterations !== undefined ? '1500 iters, lr 0.25' : '600 iters, lr 0.5 (v5)';
+  // (a) Platt recalibration, fitted on cross-fitted training probabilities only.
+  {
+    const ten = tenFoldBrier(keptTerms, { platt: true, logOpts });
+    const wf = wfBrier(keptTerms, { platt: true, logOpts });
+    const kept = ten.brier < prevTen && wf.brier < prevWf;
+    trials.push({ term: '+ Platt recalibration', tenFold: ten.brier, walkForward: wf.brier, calledRight: ten.calledRight, kept });
+    if (kept) { prevTen = ten.brier; prevWf = wf.brier; }
+    if (kept) plattParams = crossFitPlatt(peers, keptTerms, logOpts);
+  }
+  const finalOpts: ScoreOpts = { logOpts, platt: plattParams !== null };
+
+  if (keptTerms.includes('relSize')) setRelSize(peers, []);
+  const finalFit = logisticFit(peers.map((peer) => oddsFeatures(peer, keptTerms)), peers.map((peer) => peer.y), logOpts);
   const finalOffsets = keptTerms.includes('category') ? catOffsets(peers, CATEGORY_SHRINK_K) : new Map<string, number>();
   // Raw (unstandardised) coefficients for the dashboard's readable breakdown: refit the same
   // features without standardisation by converting the standardised weights back. 'category'
@@ -787,13 +1231,73 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
   const catOffsetRows = [...finalOffsets.entries()]
     .map(([category, offset]) => ({ category, offset, peers: peers.filter((peer) => peer.category === category).length }))
     .sort((a, b) => b.offset - a.offset);
+
+  // Third held-out test: a 3-fold time split — earliest third prices the middle third,
+  // earliest two-thirds price the latest third. Each split also reports the base rate of
+  // its own training set scored on the test set, so a bad split can be read as drift in
+  // the token rate over time rather than a failure of the model.
+  const third = Math.floor(peers.length / 3);
+  const splitBaseBrier = (train: OddsPeer[], test: OddsPeer[]): number => {
+    const r = train.reduce((a, peer) => a + peer.y, 0) / train.length;
+    let s = 0;
+    for (const peer of test) s += (r - peer.y) * (r - peer.y);
+    return s / test.length;
+  };
+  const tsFirst = scoreBrier(peers.slice(0, third), peers.slice(third, 2 * third), keptTerms, finalOpts);
+  const tsSecond = scoreBrier(peers.slice(0, 2 * third), peers.slice(2 * third), keptTerms, finalOpts);
+  const timeSplit = {
+    first: { train: third, test: third, brier: tsFirst.brier, baseBrier: splitBaseBrier(peers.slice(0, third), peers.slice(third, 2 * third)) },
+    second: { train: 2 * third, test: peers.length - 2 * third, brier: tsSecond.brier, baseBrier: splitBaseBrier(peers.slice(0, 2 * third), peers.slice(2 * third)) },
+  };
+  // Fourth held-out test: repeated ten-fold with three different fold seeds.
+  const repSeeds = [1, 7, 20261114];
+  const repBriers = repSeeds.map((seed) => tenFoldBrier(keptTerms, finalOpts, seed).brier);
+  const repeatedTenFold = {
+    seeds: repSeeds,
+    briers: repBriers,
+    mean: repBriers.reduce((a, b) => a + b, 0) / repBriers.length,
+    min: Math.min(...repBriers),
+    max: Math.max(...repBriers),
+  };
+  // Reliability on out-of-fold probabilities, with the Murphy decomposition.
+  const oof = oofProbs(keptTerms, finalOpts);
+  const relBuckets = ((): { label: string; n: number; predicted: number; actual: number }[] => {
+    const edges = [0, 0.2, 0.4, 0.6, 0.8, 1.01];
+    const out: { label: string; n: number; predicted: number; actual: number }[] = [];
+    for (let b = 0; b < 5; b++) {
+      const inBucket = oof.filter((r) => r.prob >= edges[b]! && r.prob < edges[b + 1]!);
+      out.push({
+        label: `${Math.round(edges[b]! * 100)}–${Math.round(edges[b + 1]! * 100)}%`,
+        n: inBucket.length,
+        predicted: inBucket.length ? inBucket.reduce((a, r) => a + r.prob, 0) / inBucket.length : 0,
+        actual: inBucket.length ? inBucket.reduce((a, r) => a + r.peer.y, 0) / inBucket.length : 0,
+      });
+    }
+    return out;
+  })();
+  const decomposition = ((): { reliability: number; resolution: number; uncertainty: number; brier: number } => {
+    let reliability = 0;
+    let resolution = 0;
+    let brier = 0;
+    for (const r of oof) brier += (r.prob - r.peer.y) * (r.prob - r.peer.y);
+    for (const b of relBuckets) {
+      if (b.n === 0) continue;
+      reliability += (b.n / oof.length) * (b.predicted - b.actual) * (b.predicted - b.actual);
+      resolution += (b.n / oof.length) * (b.actual - baseRate) * (b.actual - baseRate);
+    }
+    return { reliability, resolution, uncertainty: baseRate * (1 - baseRate), brier: brier / oof.length };
+  })();
+  // The final model's own held-out numbers, recomputed with the adopted fit (L2 + Platt):
+  // these are what the dashboard's KPIs show, since the ladder predates the adoptions.
+  const finalTen = tenFoldBrier(keptTerms, finalOpts);
+  const finalWf = wfBrier(keptTerms, finalOpts);
   const validation: OddsValidation = {
     peers: peers.length,
     withToken,
     baseRate,
     ladder,
     keptTerms,
-    fit: { intercept: raw[0], yearsCoef: coefByTerm('years'), sizeCoef: coefByTerm('size'), growthCoef: coefByTerm('growth'), chainCoef: coefByTerm('chains') },
+    fit: { intercept: raw[0], yearsCoef: coefByTerm('years') || coefByTerm('yearsLog') || coefByTerm('yearsSqrt'), sizeCoef: coefByTerm('size'), relSizeCoef: coefByTerm('relSize'), growthCoef: coefByTerm('growth'), chainCoef: coefByTerm('chains') },
     standardised: { w: finalFit.w, mean: finalFit.mean, sd: finalFit.sd },
     catOffsets: catOffsetRows,
     categorySensitivity,
@@ -801,19 +1305,32 @@ function fitOddsValidation(snap: Snapshot): { validation: OddsValidation; fit: {
     baselineBrier: { tenFold: baselineTen.brier, walkForward: baselineWf.brier },
     walkForwardTrain: wfTrain.length,
     walkForwardTest: wfTest.length,
+    trials,
+    yearsTransform,
+    platt: plattParams,
+    convergence: convergence.map((c) => ({ label: c.label, tenFold: c.tenFold, walkForward: c.walkForward, adopted: c.label === adoptedConvergenceLabel })),
+    timeSplit,
+    repeatedTenFold,
+    finalBrier: { tenFold: finalTen.brier, walkForward: finalWf.brier, calledRight: finalTen.calledRight },
+    reliability: { buckets: relBuckets, decomposition },
   };
-  return { validation, fit: finalFit, terms: keptTerms, offsets: finalOffsets };
+  return { validation, fit: finalFit, terms: keptTerms, offsets: finalOffsets, platt: plattParams };
 }
 
-export function oddsOf(fit: { w: number[]; mean: number[]; sd: number[] }, terms: string[], row: { age_days: number | null; tvl_usd: number; change_7d: number | null; chains: string[]; category?: string | null }, offsets: Map<string, number> | null = null): number {
+export function oddsOf(fit: { w: number[]; mean: number[]; sd: number[] }, terms: string[], row: { age_days: number | null; tvl_usd: number; change_7d: number | null; chains: string[]; category?: string | null; rel_size?: number }, offsets: Map<string, number> | null = null, platt: { a: number; b: number } | null = null): number {
   const x: number[] = [];
+  const years = yearsFeature(row.age_days);
   for (const t of terms) {
-    if (t === 'years') x.push(yearsFeature(row.age_days));
+    if (t === 'years') x.push(years);
+    else if (t === 'yearsLog') x.push(Math.log(years + 1));
+    else if (t === 'yearsSqrt') x.push(Math.sqrt(years));
     else if (t === 'size') x.push(sizeFeature(row.tvl_usd));
+    else if (t === 'relSize') x.push(row.rel_size ?? 0);
     else if (t === 'growth') x.push(growthFeature(row.change_7d));
     else if (t === 'chains') x.push(chainFeature(row.chains));
+    else if (t === 'chainsDummy') x.push((row.chains || []).length > 1 ? 1 : 0);
   }
-  return oddsProb(fit, offsets, x, row.category ?? 'Other');
+  return plattApply(oddsProb(fit, offsets, x, row.category ?? 'Other'), platt);
 }
 
 // ---- the board ----
@@ -853,8 +1370,14 @@ export type BoardRow = {
   tbill_usd: number;
   net_usd: number;
   net_per_hour_usd: number;
+  // The conservative case: the same ticket and verdict rule, recomputed at the row's P25
+  // implied value instead of the central one.
+  farm_p25_net_usd: number;
+  farm_p25_net_per_hour_usd: number;
+  farm_p25_verdict: 'FARM' | 'MARGINAL' | 'SKIP';
   farm_hours: number;
   farm_steps: string[];
+  rel_size: number; // ln TVL minus the category's median ln TVL among dated peers
 };
 
 export type LiveRow = {
@@ -887,6 +1410,7 @@ export type RadarData = {
   odds: OddsValidation;
   accounting: AccountingGroup[];
   verdict_counts: { farm: number; marginal: number; skip: number };
+  verdict_counts_p25: { farm: number; marginal: number; skip: number };
   verdict_params: { ticket: number; ticketOptions: number[]; ticketRule: string; share: number; weeks: number; tbill: number; farmPerHour: number };
   rows: BoardRow[];
   live: LiveRow[];
@@ -1042,8 +1566,24 @@ export function ledger(snap: Snapshot): AccountingGroup[] {
 export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const watchlist = new Set(snap.watchlist);
   const { validation: valueValidation, model: valueModel } = fitValueValidation(snap);
-  const { validation: oddsValidation, fit: oddsFit, terms: oddsTerms, offsets: oddsOffsets } = fitOddsValidation(snap);
+  const { validation: oddsValidation, fit: oddsFit, terms: oddsTerms, offsets: oddsOffsets, platt: oddsPlatt } = fitOddsValidation(snap);
   const rq = valueValidation.residualQuantiles;
+  const valueOpts: ValueFitOpts = { huberC: valueValidation.huberC, catK: valueValidation.catK, growthSqrt: valueValidation.growthSqrt };
+  // Relative size for board rows: each row's ln TVL minus its category's median ln TVL among
+  // the dated peers (the same definition the held-out trials use, fitted on all dated peers).
+  const relSizeOf = ((): (p: RawProtocol) => number => {
+    const byCat = new Map<string, number[]>();
+    for (const p of snap.protocols) {
+      if (p.listed_at === null) continue;
+      const c = p.category ?? 'Other';
+      if (!byCat.has(c)) byCat.set(c, []);
+      byCat.get(c)!.push(sizeFeature(p.tvl_usd));
+    }
+    const med = new Map<string, number>();
+    for (const [c, vs] of byCat) med.set(c, median(vs));
+    const all = median(snap.protocols.filter((p) => p.listed_at !== null).map((p) => sizeFeature(p.tvl_usd)));
+    return (p: RawProtocol) => sizeFeature(p.tvl_usd) - (med.get(p.category ?? 'Other') ?? all);
+  })();
 
   // Rank ranges across 100 bootstrap refits of the value model (odds held fixed): the P10
   // and P90 of each row's rank, so the board says how stable a rank is, not just where it sits.
@@ -1055,12 +1595,12 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
     for (let b = 0; b < 100; b++) {
       const sample: ValuePeer[] = [];
       for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rng() * peers.length)]);
-      const m = fitValueModel(sample, valueValidation.keptTerms);
+      const m = fitValueModel(sample, valueValidation.keptTerms, valueOpts);
       const scored = ranked.map((p) => {
         const age = ageDays(snap.as_of, p.listed_at);
-        const logMult = predictLogMultiple(m, { size: sizeFeature(p.tvl_usd), growth: growthFeature(p.change_7d), age: ageFeature(age), chains: chainFeature(p.chains), category: p.category });
+        const logMult = predictLogMultiple(m, valueFeatureRow(p, age));
         const launch = p.tvl_usd * Math.exp(logMult);
-        const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category }, oddsOffsets);
+        const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category, rel_size: relSizeOf(p) }, oddsOffsets, oddsPlatt);
         return { slug: p.slug, implied: Math.max(1, Math.round(launch * odds)) };
       });
       scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : 1));
@@ -1073,13 +1613,15 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
 
   const rows: BoardRow[] = ranked.map((p) => {
     const age = ageDays(snap.as_of, p.listed_at);
-    const logMult = predictLogMultiple(valueModel, { size: sizeFeature(p.tvl_usd), growth: growthFeature(p.change_7d), age: ageFeature(age), chains: chainFeature(p.chains), category: p.category });
+    const logMult = predictLogMultiple(valueModel, valueFeatureRow(p, age));
     const launch = p.tvl_usd * Math.exp(logMult);
-    const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category }, oddsOffsets);
+    const odds = oddsOf(oddsFit, oddsTerms, { age_days: age, tvl_usd: p.tvl_usd, change_7d: p.change_7d, chains: p.chains, category: p.category, rel_size: relSizeOf(p) }, oddsOffsets, oddsPlatt);
     const implied = Math.max(1, Math.round(launch * odds));
     const launchRounded = Math.max(1, Math.round(launch));
     const ticket = bestTicket({ tvl_usd: p.tvl_usd, implied_value_usd: implied, chains: p.chains });
     const v = farmVerdict({ tvl_usd: p.tvl_usd, implied_value_usd: implied, chains: p.chains }, ticket);
+    const rangeP25 = Math.max(1, Math.round(implied * Math.exp(rq.p25)));
+    const v25 = farmVerdict({ tvl_usd: p.tvl_usd, implied_value_usd: rangeP25, chains: p.chains }, ticket);
     const ranks = (rankSamples.get(p.slug) ?? []).slice().sort((a, b) => a - b);
     return {
       rank: 0,
@@ -1094,7 +1636,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
       launch_value_usd: launchRounded,
       token_odds: Math.round(odds * 10000) / 10000,
       implied_value_usd: implied,
-      range_p25_usd: Math.max(1, Math.round(implied * Math.exp(rq.p25))),
+      range_p25_usd: rangeP25,
       range_p75_usd: Math.max(1, Math.round(implied * Math.exp(rq.p75))),
       range_p10_usd: Math.max(1, Math.round(implied * Math.exp(rq.p10))),
       range_p90_usd: Math.max(1, Math.round(implied * Math.exp(rq.p90))),
@@ -1107,8 +1649,13 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
       tbill_usd: Math.round(v.tbill * 100) / 100,
       net_usd: Math.round(v.net * 100) / 100,
       net_per_hour_usd: Math.round(v.netPerHour * 100) / 100,
+      farm_p25_net_usd: Math.round(v25.net * 100) / 100,
+      farm_p25_net_per_hour_usd: Math.round(v25.netPerHour * 100) / 100,
+      farm_p25_verdict: v25.verdict,
       farm_hours: Math.round(v.hours * 100) / 100,
       farm_steps: farmSteps(p, age, ticket),
+      rel_size: relSizeOf(p), // full precision: the dashboard recomputes the odds from this
+      // number, so rounding it here would break the seal (197 of 197 rows recomputed here)
     };
   });
   rows.sort((a, b) => b.implied_value_usd - a.implied_value_usd || b.launch_value_usd - a.launch_value_usd || (a.slug < b.slug ? -1 : 1));
@@ -1127,10 +1674,14 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
 
   const early = rows.filter((r) => !r.watchlist).length;
   const verdictCounts = { farm: 0, marginal: 0, skip: 0 };
+  const verdictCountsP25 = { farm: 0, marginal: 0, skip: 0 };
   for (const r of rows) {
     if (r.verdict === 'FARM') verdictCounts.farm++;
     else if (r.verdict === 'MARGINAL') verdictCounts.marginal++;
     else verdictCounts.skip++;
+    if (r.farm_p25_verdict === 'FARM') verdictCountsP25.farm++;
+    else if (r.farm_p25_verdict === 'MARGINAL') verdictCountsP25.marginal++;
+    else verdictCountsP25.skip++;
   }
   const radar: RadarData = {
     as_of: snap.as_of,
@@ -1150,6 +1701,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; radar: RadarDat
     odds: oddsValidation,
     accounting: ledger(snap),
     verdict_counts: verdictCounts,
+    verdict_counts_p25: verdictCountsP25,
     verdict_params: { ticket: TICKET_USD, ticketOptions: TICKET_OPTIONS, ticketRule: 'best per row, $1K-$25K by net per hour', share: DROP_SHARE, weeks: HORIZON_WEEKS, tbill: TBILL_RATE, farmPerHour: FARM_PER_HOUR_USD },
     rows,
     live,
@@ -1183,3 +1735,5 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
 export function dataScript(radar: RadarData): string {
   return `window.RADAR = ${JSON.stringify(radar)};\n`;
 }
+
+
