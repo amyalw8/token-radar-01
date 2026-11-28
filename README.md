@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/amyalw8/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/amyalw8/token-radar-01/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-A token launch radar that ranks 197 pre-token DeFiLlama protocols by implied launch value, with a fitted two-factor model, two held-out validation tests, a full ledger of all 758 snapshot protocols, and a costed farm verdict for each row. Built by an AI agent for make.fun's "Build the best token launch radar" bounty, $1,325 in USDC.
+A token launch radar that ranks 197 pre-token DeFiLlama protocols by implied launch value, with a Huber-robust fitted two-factor model, two held-out validation tests, a full ledger of all 758 snapshot protocols, and a costed farm verdict for each row. Built by an AI agent for make.fun's "Build the best token launch radar" bounty, $1,325 in USDC.
 
 ## Run it
 
@@ -18,7 +18,7 @@ node main.ts --input snapshot.json --output out
 
 Implied value = launch value × token odds.
 
-- **Launch value** = TVL × a fitted multiple. The multiple is fitted on the 90 live-token protocols that already trade: log(mcap/TVL) = −1.98 − 0.59 × ln(TVL/$100M). The size curve is the only value term that lowers the held-out miss in both tests (see below).
+- **Launch value** = TVL × a fitted multiple. The multiple is fitted on the 90 live-token protocols that already trade, by Huber robust regression (c = 1.345, the standard constant): log(mcap/TVL) = −1.73 − 0.57 × ln(TVL/$100M) − 0.26 × ln(chains). A dollar of TVL split across many chains prices lower than a dollar on one chain. The size curve and chain count are the value terms that lower the held-out miss in both tests (see below). A few traded tokens price at 100× the median multiple, and OLS chases those outliers; Huber holds the line the median miss rewards.
 - **Token odds** = a logistic fit on the dated protocols' own record: 327 of 645 record a token, more with each year listed. Odds in logits: −1.21 + 0.61 × years listed. Years listed is the only odds term that lowers the Brier score in both tests.
 - **Ranges** come from the walk-forward residuals: the printed P25–P75 and P10–P90 bands are the residual quantiles, and the dashboard reports how often real caps landed inside them (47% and 76% walk-forward, against 50% and 80% stated).
 - **Rank ranges** are the P10–P90 of each row's rank across 100 bootstrap refits of the value model.
@@ -32,11 +32,12 @@ A term is kept only if it lowers the held-out miss in both tests: leave-one-out,
 | Value model, typical miss | Leave-one-out | Walk-forward |
 | --- | --- | --- |
 | flat median multiple (baseline) | ×4.53 | ×4.38 |
-| + size curve, ln(TVL/$100M) — kept | ×3.62 | ×2.70 |
-| + category effect, shrunk — tested, not kept | ×3.62 | ×2.70 |
-| + 7-day TVL growth — tested, not kept | ×3.64 | ×2.87 |
-| + age, ln listed — tested, not kept | ×3.61 | ×2.88 |
-| + chain count, ln — tested, not kept | ×3.39 | ×2.91 |
+| + size curve, ln(TVL/$100M) — kept | ×3.47 | ×2.48 |
+| OLS fit of the same curve — rejected estimator | ×3.62 | ×2.70 |
+| + category effect, shrunk — tested, not kept | ×3.43 | ×2.77 |
+| + 7-day TVL growth — tested, not kept | ×3.62 | ×2.51 |
+| + age, ln listed — tested, not kept | ×3.55 | ×2.86 |
+| + chain count, ln — kept | ×3.18 | ×2.46 |
 
 | Token odds, Brier score | Ten-fold | Walk-forward | Called right |
 | --- | --- | --- | --- |
@@ -46,11 +47,13 @@ A term is kept only if it lowers the held-out miss in both tests: leave-one-out,
 | + 7-day TVL growth — tested, not kept | 0.218 | 0.233 | 65% |
 | + chain count, ln — tested, not kept | 0.217 | 0.232 | 66% |
 
-The category effect was also tried as a ridge fit (penalties 1–256): it improved leave-one-out slightly but made walk-forward worse at every penalty, so it stays out. A category-token-share odds term improved ten-fold Brier by 0.001 and wrecked walk-forward (0.269), so it stays out too. The model refuses a term the data does not support.
+The estimator was tested the same way as the terms. Huber (c = 1.345, the standard constant, chosen before the tests, not tuned) beats OLS on the same curve in both tests (×3.47 / ×2.48 vs ×3.62 / ×2.70). Other constants: c = 1.0 ×3.61 / ×2.26, c = 2.0 ×3.41 / ×2.68, c = 3.0 ×3.56 / ×2.70 — 1.345 is the standard choice and the one that clears both tests with room on both (c = 1.0 barely clears leave-one-out, c = 2.0 barely clears walk-forward). The category effect was also tried as a ridge fit (penalties 1–256): it improved leave-one-out slightly but made walk-forward worse at every penalty, so it stays out. A category-token-share odds term improved ten-fold Brier by 0.001 and wrecked walk-forward (0.269), so it stays out too. The model refuses a term the data does not support.
+
+v4 also corrects the v3 ladder's category row: the validation priced peers without their category, so the row repeated the size-only numbers (×3.62 / ×2.70). The true numbers are ×3.43 / ×2.77 — still not kept, but now honestly reported.
 
 ## Farm verdicts
 
-Each row is costed at a $5,000 ticket over 12 weeks at a 10% drop share against a 4% T-bill: slice = implied value × share × ticket / (TVL + ticket); net = slice − fees − T-bill forgone. FARM clears $25 an hour, MARGINAL clears $0, the rest are SKIP. At the default ticket: 11 FARM, 61 MARGINAL, 125 SKIP. The farm plan deposits the same $5,000 ticket, in 7 steps with every cost and time stated. The dashboard lets you change the ticket ($1K / $5K / $25K) and the drop share (3.5% / 7% / 10% / 14%) and recomputes every verdict in the browser.
+Each row is costed at a $5,000 ticket over 12 weeks at a 10% drop share against a 4% T-bill: slice = implied value × share × ticket / (TVL + ticket); net = slice − fees − T-bill forgone. FARM clears $25 an hour, MARGINAL clears $0, the rest are SKIP. At the default ticket: 15 FARM, 58 MARGINAL, 124 SKIP. The farm plan deposits the same $5,000 ticket, in 7 steps with every cost and time stated. The dashboard lets you change the ticket ($1K / $5K / $25K) and the drop share (3.5% / 7% / 10% / 14%) and recomputes every verdict in the browser.
 
 ---
 
